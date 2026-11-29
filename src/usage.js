@@ -8,6 +8,7 @@ const ACCOUNT_USAGE_STATES = Object.freeze({
   LIMITED: 'limited',
   COOLING: 'cooling',
   OFFLINE: 'offline',
+  UNKNOWN: 'unknown',
 });
 
 // 从账号 auth 中提取调用 Usage 接口所需的最小凭据。
@@ -59,7 +60,7 @@ const buildUsageEntries = (accounts) => {
     const fields = extractAuthFields(account);
     if (!fields) return [];
     return [{
-      key: account.id,
+      key: account.key,
       token: fields.accessToken,
       accountId: fields.accountId,
     }];
@@ -99,24 +100,7 @@ const fetchUsageOne = async (entry, fetchImpl = fetch) => {
       total_reset: total.reset_at ?? null,
     };
   } catch (error) {
-    return { key: entry.key, error: error.message };
-  }
-};
-
-// 用 Usage 接口探活账号，避免依赖本地 codex 命令或模型列表输出。
-const probeAccountStatus = async (account, fetchImpl = fetch) => {
-  const fields = extractAuthFields(account);
-  if (!fields) return 'offline';
-  try {
-    const response = await fetchImpl(USAGE_ENDPOINT, {
-      headers: buildUsageHeaders(fields.accessToken, fields.accountId),
-      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-    });
-    if (response.ok) return 'online';
-    if (response.status === 401 || response.status === 403) return 'offline';
-    return 'unknown';
-  } catch (_) {
-    return 'unknown';
+    return { key: entry.key, error: (error.cause && error.cause.code) || error.name };
   }
 };
 
@@ -147,10 +131,6 @@ const usageFor = (results, key) => {
   return results.find((item) => item.key === key) || null;
 };
 
-const usageAvailableForAccount = (results, key) => {
-  return hasUsageFields(usageFor(results, key));
-};
-
 const classifyPrimaryWindow = (usedPercent) => {
   if (!isValidPercent(usedPercent)) return ACCOUNT_USAGE_STATES.COOLING;
   if (usedPercent >= QUOTA_COOLING_PERCENT) return ACCOUNT_USAGE_STATES.COOLING;
@@ -162,7 +142,11 @@ const classifyPrimaryWindow = (usedPercent) => {
 
 // 统一账号额度状态，供自动切换和后续展示逻辑复用。
 const getAccountUsageState = (item) => {
-  if (!hasUsageFields(item)) return ACCOUNT_USAGE_STATES.OFFLINE;
+  if (!item || (!isValidPercent(item.next_used) && !isValidPercent(item.total_used))) {
+    // 只有凭据缺失或被拒才算离线；网络、服务异常和缺额度数据不能当作账号不可用。
+    const rejected = !item || item.error === 401 || item.error === 403;
+    return rejected ? ACCOUNT_USAGE_STATES.OFFLINE : ACCOUNT_USAGE_STATES.UNKNOWN;
+  }
   // 免费账号和只有总周期限额的账号没有 Next 窗口，只按 Total 判断。
   if (item.plan === 'free' || !isValidPercent(item.next_used)) return classifyPrimaryWindow(item.total_used);
   // 只有 Next 窗口的账号（如部分 team 访问令牌账号）只按 Next 判断。
@@ -191,8 +175,7 @@ module.exports = {
   fetchPersonalAccessTokenProfile,
   getAccountUsageState,
   hasUsageData,
+  hasUsageFields,
   loadUsage,
-  probeAccountStatus,
-  usageAvailableForAccount,
   usageFor,
 };

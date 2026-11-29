@@ -38,18 +38,20 @@ const assertNotSymlink = (targetPath, message) => {
   }
 };
 
-const ensureReadableFile = (filePath) => {
-  if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
-    throw new Error(`文件不存在：${filePath}`);
-  }
-  assertNotSymlink(filePath, '拒绝读取符号链接文件');
-  fs.accessSync(filePath, fs.constants.R_OK);
-};
-
 const ensureDir = (dirPath) => {
   fs.mkdirSync(dirPath, { recursive: true, mode: 0o700 });
   assertNotSymlink(dirPath, '拒绝写入符号链接目录');
   try { fs.chmodSync(dirPath, 0o700); } catch (_) {}
+};
+
+// 不透传解析错误：其中带文件原文，可能含令牌。
+const readJsonFile = (filePath) => {
+  const text = fs.readFileSync(filePath, 'utf8');
+  try {
+    return JSON.parse(text);
+  } catch (_) {
+    throw new Error(`${filePath} 不是有效的 JSON`);
+  }
 };
 
 // 先写唯一临时文件再 rename，避免 auth.json 出现半写入状态或并发冲突。
@@ -88,9 +90,9 @@ const writeFileAtomically = (targetPath, data) => {
 module.exports = {
   assertNotSymlink,
   ensureDir,
-  ensureReadableFile,
   getAccountsFile,
   getCodexHome,
   getHomeDir,
+  readJsonFile,
   writeFileAtomically,
 };

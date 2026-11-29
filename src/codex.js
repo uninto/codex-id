@@ -20,51 +20,6 @@ const isExecutable = (filePath) => {
   }
 };
 
-const archAliases = (arch = process.arch) => {
-  const aliases = {
-    arm64: ['arm64', 'aarch64'],
-    ia32: ['ia32', 'x86'],
-    x64: ['x64', 'x86_64'],
-  };
-  return aliases[arch] || [arch];
-};
-
-const platformAliases = (platform = process.platform) => {
-  const aliases = {
-    darwin: ['darwin', 'macos'],
-    linux: ['linux'],
-    win32: ['win32', 'windows'],
-  };
-  return aliases[platform] || [platform];
-};
-
-const compatibleVscodePlatformNames = (
-  platform = process.platform,
-  arch = process.arch,
-) => {
-  return platformAliases(platform).flatMap((platformName) => {
-    return archAliases(arch).map((archName) => `${platformName}-${archName}`);
-  });
-};
-
-const platformNameFromExtension = (extensionName) => {
-  const match = extensionName.match(/^openai\.chatgpt-.+?-(.+-.+)$/);
-  return match ? match[1] : '';
-};
-
-const orderedVscodePlatformNames = (
-  extensionName,
-  platform = process.platform,
-  arch = process.arch,
-) => {
-  const compatibleNames = compatibleVscodePlatformNames(platform, arch);
-  const parsedName = platformNameFromExtension(extensionName);
-  return [
-    compatibleNames.includes(parsedName) ? parsedName : '',
-    ...compatibleNames,
-  ].filter(Boolean);
-};
-
 // 按 PATH 顺序查找命令，找到第一个可执行文件即返回。
 const findOnPath = (command, env = process.env) => {
   const pathValue = env.PATH || '';
@@ -77,23 +32,20 @@ const findOnPath = (command, env = process.env) => {
   return '';
 };
 
-// VS Code 插件内也可能自带 codex 二进制，作为 PATH 之外的兜底来源。
-const findVscodeCodex = (env = process.env) => {
+// VS Code 插件内也带 codex，作为 PATH 之外的兜底来源。
+const findVscodeCodex = (env = process.env, platform = process.platform) => {
   const extensionsDir = path.join(getHomeDir(env), '.vscode', 'extensions');
   if (!fs.existsSync(extensionsDir)) return '';
-  const extensionNames = fs.readdirSync(extensionsDir).filter((name) => {
-    return name.startsWith('openai.chatgpt-');
-  });
+  // 插件里可能带其他系统的程序（如 Windows 版带 WSL 用的 Linux 版），按目录名前缀过滤。
+  const ownDir = { darwin: /^(darwin|macos)-/, win32: /^(win32|windows)-/ }[platform] || new RegExp(`^${platform}-`);
+  const names = platform === 'win32' ? ['codex.cmd', 'codex.exe'] : ['codex'];
 
-  for (const extensionName of extensionNames.reverse()) {
+  for (const extensionName of fs.readdirSync(extensionsDir).sort().reverse()) {
     const binDir = path.join(extensionsDir, extensionName, 'bin');
-    if (!fs.existsSync(binDir)) continue;
-    const candidates = new Set(orderedVscodePlatformNames(extensionName));
-    const found = [...candidates]
-      .filter((platformName) => fs.existsSync(path.join(binDir, platformName)))
-      .flatMap((platformName) =>
-        executableNames('codex').map((name) => path.join(binDir, platformName, name)),
-      )
+    if (!extensionName.startsWith('openai.chatgpt-') || !fs.existsSync(binDir)) continue;
+    const found = fs.readdirSync(binDir)
+      .filter((dir) => ownDir.test(dir))
+      .flatMap((dir) => names.map((name) => path.join(binDir, dir, name)))
       .find(isExecutable);
     if (found) return found;
   }
@@ -114,10 +66,6 @@ const findCodexBin = (env = process.env) => {
 };
 
 module.exports = {
-  __test: {
-    compatibleVscodePlatformNames,
-    orderedVscodePlatformNames,
-    platformNameFromExtension,
-  },
   findCodexBin,
+  findVscodeCodex,
 };

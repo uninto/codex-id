@@ -1,8 +1,9 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
-const { spawnSync } = require('node:child_process');
+const { spawn, spawnSync } = require('node:child_process');
 const { PassThrough, Writable } = require('node:stream');
 const { test } = require('node:test');
 const commands = require('../src/commands');
@@ -54,6 +55,11 @@ const syncTestStoreFromAccountFixtureDir = (homeDir, auth) => {
   const existing = readAccounts(env).filter((account) => account.id !== normalizeAccount(auth).id);
   writeAccounts([...existing, normalizeAccount(auth)], env);
 };
+
+// 用例按账号显示名声明额度，这里换成账号的内部标识。
+const stubUsage = (results) => async (accounts) => results.map((result) => {
+  return { ...result, key: accounts.find((account) => account.id === result.key).key };
+});
 
 const writeUsageAuth = (homeDir, email) => {
   writeAuth(homeDir, email, {
@@ -145,6 +151,11 @@ const runCli = (args, options = {}) => {
       ...process.env,
       CX_PROGRESS: '0',
       NO_COLOR: '1',
+      // 指向本地关闭端口，避免用例读取本机系统代理或访问外网。
+      HTTPS_PROXY: 'http://127.0.0.1:9',
+      https_proxy: 'http://127.0.0.1:9',
+      NO_PROXY: '',
+      no_proxy: '',
       ...options.env,
     },
     input: options.input,
@@ -176,7 +187,7 @@ test('list shows sorted accounts and marks the current account', () => {
   });
 
   assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stdout, /No\.\s+Account\s+Status/);
+  assert.match(result.stdout, /No\.\s+Account\s+Plan/);
   assert.match(result.stdout, /1\*\s+a@example\.com\s+离线/);
   assert.match(result.stdout, /2\s+z@example\.com\s+离线/);
 });
@@ -211,7 +222,7 @@ test('list shows progress on stderr when progress is forced', () => {
   });
 
   assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stderr, /正在探活账号 1\/1：a@example\.com/);
+  assert.match(result.stderr, /正在查询账号额度/);
 });
 
 test('codex-id.json stores only auth objects without derived identity fields', () => {
@@ -345,14 +356,14 @@ test('list renders usage columns and light gray cooling rows', async () => {
   writeAuth(path.join(accountsRoot, 'free@example.com'), 'free@example.com');
 
   const originalLoadUsage = usage.loadUsage;
-  usage.loadUsage = async () => [{
+  usage.loadUsage = stubUsage([{
     key: 'free@example.com',
     plan: 'free',
     next_used: null,
     next_reset: null,
     total_used: 100,
     total_reset: null,
-  }];
+  }]);
 
   const originalNoColor = process.env.NO_COLOR;
   delete process.env.NO_COLOR;
@@ -387,7 +398,7 @@ test('list displays personal access token email from usage response', async () =
   writePersonalAccessTokenAccount(home, 'at-test-token-CQUreFI');
 
   const originalLoadUsage = usage.loadUsage;
-  usage.loadUsage = async () => [{
+  usage.loadUsage = stubUsage([{
     key: 'pat-CQUreFI',
     email: 'token@example.com',
     plan: 'team',
@@ -395,7 +406,7 @@ test('list displays personal access token email from usage response', async () =
     next_reset: null,
     total_used: 31,
     total_reset: null,
-  }];
+  }]);
   const chunks = [];
   const output = new Writable({
     write(chunk, encoding, callback) {
@@ -452,14 +463,14 @@ test('list renders monthly total window without window label', async () => {
   writeAuth(path.join(accountsRoot, 'free@example.com'), 'free@example.com');
 
   const originalLoadUsage = usage.loadUsage;
-  usage.loadUsage = async () => [{
+  usage.loadUsage = stubUsage([{
     key: 'free@example.com',
     plan: 'free',
     next_used: null,
     next_reset: null,
     total_used: 5,
     total_reset: Math.floor(Date.now() / 1000) + 30 * 24 * 60 * 60,
-  }];
+  }]);
 
   const chunks = [];
   const output = new Writable({
@@ -490,14 +501,14 @@ test('list renders near total reset as time', async () => {
   writeAuth(path.join(accountsRoot, 'near-total@example.com'), 'near-total@example.com');
 
   const originalLoadUsage = usage.loadUsage;
-  usage.loadUsage = async () => [{
+  usage.loadUsage = stubUsage([{
     key: 'near-total@example.com',
     plan: 'free',
     next_used: null,
     next_reset: null,
     total_used: 5,
     total_reset: Math.floor(Date.now() / 1000) + 2 * 60 * 60,
-  }];
+  }]);
 
   const chunks = [];
   const output = new Writable({
@@ -527,14 +538,14 @@ test('current account keeps its status color instead of selected color', async (
   writeAuth(path.join(home, '.codex'), 'current@example.com');
 
   const originalLoadUsage = usage.loadUsage;
-  usage.loadUsage = async () => [{
+  usage.loadUsage = stubUsage([{
     key: 'current@example.com',
     plan: 'pro',
     next_used: 100,
     next_reset: null,
     total_used: 20,
     total_reset: null,
-  }];
+  }]);
 
   const originalNoColor = process.env.NO_COLOR;
   delete process.env.NO_COLOR;
@@ -562,61 +573,47 @@ test('current account keeps its status color instead of selected color', async (
   assert.match(stdout, /\u001b\[90m1\u001b\[0m\u001b\[32m\*\u001b\[0m\u001b\[90m\s+current@example\.com\s+Pro\s+0%/);
 });
 
-test('usage rows use status colors for limited cooling and offline accounts', () => {
+test('usage rows use status colors for limited and cooling accounts', () => {
   assert.equal(getUsageRowColor({
-    isOffline: false,
     planLabel: 'Free',
     totalUsed: 100,
     nextPercent: '-',
     totalPercent: '0%',
   }), 'gray');
   assert.equal(getUsageRowColor({
-    isOffline: false,
     planLabel: 'Free',
     totalUsed: 98,
     nextPercent: '-',
     totalPercent: '2%',
   }), 'lightYellow');
   assert.equal(getUsageRowColor({
-    isOffline: false,
     planLabel: 'Pro',
     nextPercent: '0%',
     totalPercent: '40%',
   }), 'gray');
   assert.equal(getUsageRowColor({
-    isOffline: false,
     planLabel: 'Pro',
     nextUsed: 0,
     nextPercent: '100%',
     totalPercent: '40%',
   }), '');
   assert.equal(getUsageRowColor({
-    isOffline: false,
     planLabel: 'Pro',
     nextPercent: '30%',
     totalPercent: '0%',
   }), 'gray');
   assert.equal(getUsageRowColor({
-    isOffline: false,
     planLabel: 'Pro',
     nextPercent: '30%',
     totalPercent: '40%',
   }), '');
   assert.equal(getUsageRowColor({
-    isOffline: true,
-    planLabel: 'Pro',
-    nextPercent: '30%',
-    totalPercent: '40%',
-  }), 'lightRed');
-  assert.equal(getUsageRowColor({
-    isOffline: false,
     planLabel: 'Pro',
     nextUsed: 98,
     nextPercent: '2%',
     totalPercent: '40%',
   }), 'lightYellow');
   assert.equal(getUsageRowColor({
-    isOffline: false,
     planLabel: 'Pro',
     nextUsed: 100,
     nextPercent: '0%',
@@ -651,7 +648,7 @@ test('account usage state classifies paid total-only quota by total window', () 
   assert.equal(usage.getAccountUsageState({ plan: 'pro', next_used: null, total_used: 40 }), ACCOUNT_USAGE_STATES.AVAILABLE);
   assert.equal(usage.getAccountUsageState({ plan: 'pro', next_used: null, total_used: 98 }), ACCOUNT_USAGE_STATES.LIMITED);
   assert.equal(usage.getAccountUsageState({ plan: 'pro', next_used: null, total_used: 100 }), ACCOUNT_USAGE_STATES.COOLING);
-  assert.equal(usage.getAccountUsageState({ plan: 'pro', next_used: null, total_used: null }), ACCOUNT_USAGE_STATES.COOLING);
+  assert.equal(usage.getAccountUsageState({ plan: 'pro', next_used: null, total_used: null }), ACCOUNT_USAGE_STATES.UNKNOWN);
   assert.equal(getUsageRowColor({ planLabel: 'Pro', nextUsed: null, totalUsed: 98, nextPercent: '-', totalPercent: '2%' }), 'lightYellow');
 });
 
@@ -661,9 +658,12 @@ test('account usage state classifies paid next-only quota by next window', () =>
   assert.equal(usage.getAccountUsageState({ plan: 'team', next_used: 100, total_used: null }), ACCOUNT_USAGE_STATES.COOLING);
 });
 
-test('account usage state classifies missing usage as offline', () => {
+test('account usage state separates rejected credentials from unknown failures', () => {
   assert.equal(usage.getAccountUsageState(null), ACCOUNT_USAGE_STATES.OFFLINE);
-  assert.equal(usage.getAccountUsageState({ key: 'offline@example.com', error: 'timeout' }), ACCOUNT_USAGE_STATES.OFFLINE);
+  assert.equal(usage.getAccountUsageState({ error: 401 }), ACCOUNT_USAGE_STATES.OFFLINE);
+  assert.equal(usage.getAccountUsageState({ error: 403 }), ACCOUNT_USAGE_STATES.OFFLINE);
+  assert.equal(usage.getAccountUsageState({ error: 500 }), ACCOUNT_USAGE_STATES.UNKNOWN);
+  assert.equal(usage.getAccountUsageState({ error: 'timeout' }), ACCOUNT_USAGE_STATES.UNKNOWN);
 });
 
 test('auto switch triggers for limited cooling or offline current accounts', () => {
@@ -672,7 +672,8 @@ test('auto switch triggers for limited cooling or offline current accounts', () 
     { key: 'mid-available@example.com', plan: 'pro', next_used: 50, total_used: 40 },
     { key: 'limited@example.com', plan: 'pro', next_used: 98, total_used: 40 },
     { key: 'cooling@example.com', plan: 'pro', next_used: 100, total_used: 40 },
-    { key: 'offline@example.com', error: 'timeout' },
+    { key: 'offline@example.com', error: 401 },
+    { key: 'unknown@example.com', error: 500 },
   ];
 
   assert.equal(usage.accountShouldAutoSwitch(results, 'available@example.com'), false);
@@ -680,25 +681,7 @@ test('auto switch triggers for limited cooling or offline current accounts', () 
   assert.equal(usage.accountShouldAutoSwitch(results, 'limited@example.com'), true);
   assert.equal(usage.accountShouldAutoSwitch(results, 'cooling@example.com'), true);
   assert.equal(usage.accountShouldAutoSwitch(results, 'offline@example.com'), true);
-});
-
-test('probe account status uses usage endpoint response status', async () => {
-  const home = makeTempHome();
-  writeUsageAuth(path.join(home, '.codex-test-accounts', 'online@example.com'), 'online@example.com');
-  const [accountHome] = readAccounts({ HOME: home });
-
-  assert.equal(await usage.probeAccountStatus(accountHome, async () => ({
-    ok: true,
-    status: 200,
-  })), 'online');
-  assert.equal(await usage.probeAccountStatus(accountHome, async () => ({
-    ok: false,
-    status: 401,
-  })), 'offline');
-  assert.equal(await usage.probeAccountStatus(accountHome, async () => ({
-    ok: false,
-    status: 500,
-  })), 'unknown');
+  assert.equal(usage.accountShouldAutoSwitch(results, 'unknown@example.com'), false);
 });
 
 test('usage requests avoid browser user agent challenge', async () => {
@@ -722,9 +705,8 @@ test('usage requests avoid browser user agent challenge', async () => {
   };
 
   await usage.loadUsage([account], fetchImpl);
-  await usage.probeAccountStatus(account, fetchImpl);
 
-  assert.equal(calls.length, 2);
+  assert.equal(calls.length, 1);
   for (const call of calls) {
     assert.equal(call.options.headers.Authorization, 'Bearer access-token-online@example.com');
     assert.equal(call.options.headers['ChatGPT-Account-Id'], 'account-online@example.com');
@@ -752,12 +734,10 @@ test('usage requests with personal access token omit ChatGPT account id', async 
   };
 
   const results = await usage.loadUsage([account], fetchImpl);
-  const status = await usage.probeAccountStatus(account, fetchImpl);
 
-  assert.equal(results[0].key, 'pat-CQUreFI');
+  assert.equal(results[0].key, 'at-test-token-CQUreFI');
   assert.equal(results[0].email, 'token@example.com');
-  assert.equal(status, 'online');
-  assert.equal(calls.length, 2);
+  assert.equal(calls.length, 1);
   for (const call of calls) {
     assert.equal(call.options.headers.Authorization, 'Bearer at-test-token-CQUreFI');
     assert.equal(Object.hasOwn(call.options.headers, 'ChatGPT-Account-Id'), false);
@@ -785,7 +765,7 @@ test('usage load maps monthly quota window to total fields', async () => {
   }));
 
   assert.deepEqual(results, [{
-    key: 'monthly@example.com',
+    key: 'monthly@example.com|account-monthly@example.com',
     email: '',
     plan: 'free',
     next_used: null,
@@ -816,59 +796,6 @@ test('list rejects symlinked codex-id.json', () => {
   assert.match(result.stderr, /拒绝读取符号链接账号库/);
 });
 
-test('remove shows indexed progress while probing accounts', () => {
-  const home = makeTempHome();
-  const accountsRoot = path.join(home, '.codex-test-accounts');
-  writeAuth(path.join(accountsRoot, 'offline@example.com'), 'offline@example.com');
-
-  const result = runCli(['remove'], {
-    env: {
-      HOME: home,
-      CX_PROGRESS: '1',
-    },
-    input: 'x\n',
-  });
-
-  assert.equal(result.status, 1);
-  assert.match(result.stderr, /正在检测账号 1\/1：offline@example\.com/);
-});
-
-test('remove without selector does not require codex binary for probing', () => {
-  const home = makeTempHome();
-  const accountsRoot = path.join(home, '.codex-test-accounts');
-  writeAuth(path.join(accountsRoot, 'offline@example.com'), 'offline@example.com');
-
-  const result = runCli(['remove'], {
-    env: {
-      HOME: home,
-      CX_PROGRESS: '1',
-    },
-    input: 'x\n',
-  });
-
-  assert.equal(result.status, 1);
-  assert.doesNotMatch(result.stderr, /找不到 codex/);
-});
-
-test('confirmation reports invalid input distinctly', async () => {
-  const { confirmRemoval } = require('../src/terminal');
-  const input = new PassThrough();
-  input.isTTY = true;
-  input.end('x\n');
-  const chunks = [];
-  const output = new Writable({
-    write(chunk, encoding, callback) {
-      chunks.push(chunk.toString());
-      callback();
-    },
-  });
-
-  const confirmed = await confirmRemoval('offline@example.com', input, output);
-
-  assert.equal(confirmed, false);
-  assert.match(chunks.join(''), /输入无效，已取消删除离线账号：offline@example\.com/);
-});
-
 test('use without selector shows progress when checking current account quota', async () => {
   const { withProgress } = require('../src/terminal');
   const messages = [];
@@ -892,7 +819,7 @@ test('use without selector keeps current account when no available account exist
   writeAuth(path.join(home, '.codex'), 'current@example.com');
 
   const originalLoadUsage = usage.loadUsage;
-  usage.loadUsage = async () => ([
+  usage.loadUsage = stubUsage([
     { key: 'current@example.com', plan: 'pro', next_used: 98, next_reset: null, total_used: 0, total_reset: null },
     { key: 'other@example.com', plan: 'pro', next_used: 99, next_reset: null, total_used: 0, total_reset: null },
   ]);
@@ -927,7 +854,7 @@ test('use without selector keeps current account while current state is availabl
   writeAuth(path.join(home, '.codex'), 'current@example.com');
 
   const originalLoadUsage = usage.loadUsage;
-  usage.loadUsage = async () => ([
+  usage.loadUsage = stubUsage([
     { key: 'better@example.com', plan: 'pro', next_used: 20, next_reset: null, total_used: 0, total_reset: null },
     { key: 'current@example.com', plan: 'pro', next_used: 50, next_reset: null, total_used: 40, total_reset: null },
   ]);
@@ -962,7 +889,7 @@ test('use without selector switches to an available account when current state i
   writeAuth(path.join(home, '.codex'), 'current@example.com');
 
   const originalLoadUsage = usage.loadUsage;
-  usage.loadUsage = async () => ([
+  usage.loadUsage = stubUsage([
     { key: 'better@example.com', plan: 'pro', next_used: 2, next_reset: null, total_used: 0, total_reset: null },
     { key: 'current@example.com', plan: 'pro', next_used: 98, next_reset: null, total_used: 0, total_reset: null },
   ]);
@@ -998,7 +925,7 @@ test('use without selector skips paid accounts whose total quota is cooling', as
   writeAuth(path.join(home, '.codex'), 'current@example.com');
 
   const originalLoadUsage = usage.loadUsage;
-  usage.loadUsage = async () => ([
+  usage.loadUsage = stubUsage([
     { key: 'a-cooldown@example.com', plan: 'pro', next_used: 10, next_reset: null, total_used: 100, total_reset: null },
     { key: 'z-better@example.com', plan: 'pro', next_used: 2, next_reset: null, total_used: 40, total_reset: null },
     { key: 'current@example.com', plan: 'pro', next_used: 98, next_reset: null, total_used: 40, total_reset: null },
@@ -1036,7 +963,7 @@ test('use without selector switches to first available account without comparing
   writeAuth(path.join(home, '.codex'), 'current@example.com');
 
   const originalLoadUsage = usage.loadUsage;
-  usage.loadUsage = async () => ([
+  usage.loadUsage = stubUsage([
     { key: 'a-higher@example.com', plan: 'pro', next_used: 50, next_reset: null, total_used: 0, total_reset: null },
     { key: 'z-available@example.com', plan: 'pro', next_used: 2, next_reset: null, total_used: 0, total_reset: null },
     { key: 'current@example.com', plan: 'pro', next_used: 98, next_reset: null, total_used: 40, total_reset: null },
@@ -1084,8 +1011,8 @@ test('use copies selected account auth into the active Codex slot', () => {
 });
 
 test('validateName rejects non-email account names', () => {
-  assert.throws(() => validateName('foo'), /账号只能是邮箱、短 ID 或个人访问令牌短标识/);
-  assert.throws(() => validateName('demo_1'), /账号只能是邮箱、短 ID 或个人访问令牌短标识/);
+  assert.throws(() => validateName('foo'), /账号只能是邮箱、短 ID、pat-短标识或 key-短标识/);
+  assert.throws(() => validateName('demo_1'), /账号只能是邮箱、短 ID、pat-短标识或 key-短标识/);
   assert.doesNotThrow(() => validateName('ok@example.com'));
   assert.doesNotThrow(() => validateName('pat-CQUreFI'));
 });
@@ -1102,7 +1029,7 @@ test('use rejects non-email selectors', () => {
   });
 
   assert.equal(result.status, 1);
-  assert.match(result.stderr, /账号只能是邮箱、短 ID 或个人访问令牌短标识/);
+  assert.match(result.stderr, /账号只能是邮箱、短 ID、pat-短标识或 key-短标识/);
 });
 
 test('add accepts a personal access token argument', async () => {
@@ -1242,25 +1169,6 @@ test('use accepts short account_id selector when email is missing', () => {
   assert.match(result.stdout, /已切换 Codex 账号：6b17e1c8/);
 });
 
-test('init syncs the active Codex account without jq', () => {
-  const home = makeTempHome();
-  const binDir = path.join(home, 'bin');
-  fs.mkdirSync(binDir, { recursive: true });
-  const codexBin = writeFakeCodex(binDir);
-  writeAuth(path.join(home, '.codex'), 'init@example.com');
-
-  const result = runCli(['init'], {
-    env: {
-      HOME: home,
-      CODEX_BIN: codexBin,
-    },
-  });
-
-  assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stdout, /已同步当前 Codex 账号：init@example\.com/);
-  assert.deepEqual(readAccounts({ HOME: home }).map((account) => account.id), ['init@example.com']);
-});
-
 test('add overwrites an existing account with the new login result', () => {
   const home = makeTempHome();
   const accountsRoot = path.join(home, '.codex-test-accounts');
@@ -1332,39 +1240,6 @@ test('add falls back to short account_id when email is missing', () => {
   assert.deepEqual(readAccounts({ HOME: home }).map((account) => account.id), ['6b17e1c8']);
 });
 
-test('init falls back to short account_id when email is missing', () => {
-  const home = makeTempHome();
-  const binDir = path.join(home, 'bin');
-  fs.mkdirSync(binDir, { recursive: true });
-  const codexBin = writeFakeCodex(binDir);
-  writeAuthWithIdentity(
-    path.join(home, '.codex'),
-    {},
-    { account_id: '6b17e1c8-12c3-4dea-a754-268a3be6e690' },
-  );
-
-  const result = runCli(['init'], {
-    env: {
-      HOME: home,
-      CODEX_BIN: codexBin,
-    },
-  });
-
-  assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stdout, /已同步当前 Codex 账号：6b17e1c8/);
-  assert.deepEqual(readAccounts({ HOME: home }).map((account) => account.id), ['6b17e1c8']);
-});
-
-test('probe account status returns offline without credentials and unknown when fetch fails', async () => {
-  const home = makeTempHome();
-  assert.equal(await usage.probeAccountStatus({ id: 'noauth', auth: {} }, async () => ({ ok: true })), 'offline');
-
-  writeUsageAuth(path.join(home, '.codex-test-accounts', 'has@example.com'), 'has@example.com');
-  const [account] = readAccounts({ HOME: home });
-  // 请求异常时应返回 unknown，而不是 offline。
-  assert.equal(await usage.probeAccountStatus(account, async () => { throw new Error('network down'); }), 'unknown');
-});
-
 test('getHomeDir handles Windows-style envs and msys HOME', () => {
   const { getHomeDir } = require('../src/paths');
   // 非 Windows 平台只能验证 POSIX 路径；Windows 平台验证 USERPROFILE / msys 兼容。
@@ -1375,44 +1250,6 @@ test('getHomeDir handles Windows-style envs and msys HOME', () => {
   } else {
     assert.equal(getHomeDir({ HOME: '/home/foo' }), '/home/foo');
   }
-});
-
-test('vscode codex lookup only uses compatible platform bins', () => {
-  const { findCodexBin, __test } = require('../src/codex');
-  const home = makeTempHome();
-  const binDir = path.join(
-    home,
-    '.vscode',
-    'extensions',
-    `openai.chatgpt-test-${__test.compatibleVscodePlatformNames()[0]}`,
-    'bin',
-  );
-  const compatibleName = __test.compatibleVscodePlatformNames()[0];
-  const compatibleDir = path.join(binDir, compatibleName);
-  const incompatibleDir = path.join(binDir, 'linux-x86_64');
-  const executableName = process.platform === 'win32' ? 'codex.cmd' : 'codex';
-  fs.mkdirSync(compatibleDir, { recursive: true });
-  fs.mkdirSync(incompatibleDir, { recursive: true });
-  fs.writeFileSync(path.join(incompatibleDir, 'codex'), 'not for this platform');
-  fs.writeFileSync(path.join(compatibleDir, executableName), '#!/usr/bin/env sh\nexit 0\n', { mode: 0o755 });
-
-  const codexBin = findCodexBin({ HOME: home, PATH: '' });
-
-  assert.equal(codexBin, path.join(compatibleDir, executableName));
-  assert.equal(
-    __test.platformNameFromExtension('openai.chatgpt-26.422.30944-win32-x64'),
-    'win32-x64',
-  );
-  assert.equal(
-    __test.orderedVscodePlatformNames('openai.chatgpt-26.422.30944-win32-x64', 'win32', 'x64')[0],
-    'win32-x64',
-  );
-  assert.equal(
-    __test.orderedVscodePlatformNames('openai.chatgpt-26.422.30944-linux-x86_64', 'win32', 'x64')[0],
-    'win32-x64',
-  );
-  assert.ok(__test.compatibleVscodePlatformNames('win32', 'x64').includes('win32-x64'));
-  assert.ok(!__test.compatibleVscodePlatformNames('win32', 'x64').includes('linux-x86_64'));
 });
 
 test('use without selector reports empty account store instead of failing on usage', async () => {
@@ -1459,4 +1296,450 @@ test('writeFileAtomically leaves no temp residue and refuses to overwrite a syml
     const after = fs.readdirSync(targetDir);
     assert.deepEqual(after.filter((n) => n.includes('.tmp.')), []);
   }
+});
+
+// 假代理只记录 CONNECT 目标并拒绝隧道，请求不会离开本机。
+const proxyTargetsOfCli = async () => {
+  const targets = [];
+  const proxy = http.createServer();
+  proxy.on('connect', (request, socket) => {
+    targets.push(request.url);
+    socket.end('HTTP/1.1 502 Bad Gateway\r\n\r\n');
+  });
+  await new Promise((resolve) => proxy.listen(0, '127.0.0.1', resolve));
+  const url = `http://127.0.0.1:${proxy.address().port}`;
+  const child = spawn(process.execPath, [CLI, 'add', 'at-proxy-test-token'], {
+    env: {
+      ...process.env,
+      HOME: makeTempHome(),
+      HTTPS_PROXY: url,
+      https_proxy: url,
+      NO_PROXY: '',
+      no_proxy: '',
+    },
+    stdio: 'ignore',
+  });
+  await new Promise((resolve) => child.on('close', resolve));
+  proxy.close();
+  return targets;
+};
+
+const proxySkip = typeof http.setGlobalProxyFromEnv !== 'function' && '当前 Node 不支持环境代理';
+
+test('cli requests go through HTTPS_PROXY', { skip: proxySkip }, async () => {
+  assert.deepEqual(await proxyTargetsOfCli(), ['chatgpt.com:443']);
+});
+
+test('invalid proxy value warns without blocking local commands', { skip: proxySkip }, () => {
+  const result = runCli(['help'], { env: { HTTPS_PROXY: '127.0.0.1:1', https_proxy: '127.0.0.1:1' } });
+
+  assert.equal(result.status, 0);
+  assert.match(result.stderr, /代理地址无效/);
+});
+
+const { resolveProxy } = require('../src/proxy');
+
+const regOutput = (values) => Object.entries(values).map(([name, value]) => `    ${name}    REG_SZ    ${value}\r\n`).join('');
+const proxyOf = (platform, text) => resolveProxy({}, platform, () => text);
+
+test('proxy falls back to the system HTTPS proxy', () => {
+  const scutil = '<dictionary> {\n  HTTPSEnable : 1\n  HTTPSPort : 1082\n  HTTPSProxy : 127.0.0.1\n}\n';
+  const single = regOutput({ ProxyEnable: '0x1', ProxyServer: '127.0.0.1:7890' });
+  const perKind = regOutput({ ProxyEnable: '0x1', ProxyServer: 'http=a:1;https=b:2' });
+
+  assert.deepEqual(proxyOf('darwin', scutil), { proxyEnv: { HTTPS_PROXY: 'http://127.0.0.1:1082' } });
+  assert.deepEqual(proxyOf('win32', single), { proxyEnv: { HTTPS_PROXY: 'http://127.0.0.1:7890' } });
+  assert.deepEqual(proxyOf('win32', perKind), { proxyEnv: { HTTPS_PROXY: 'http://b:2' } });
+  assert.deepEqual(proxyOf('darwin', scutil.replace('Enable : 1', 'Enable : 0')), {});
+  assert.deepEqual(proxyOf('win32', single.replace('0x1', '0x0')), {});
+});
+
+test('proxy env wins and linux never reads system settings', () => {
+  const unexpected = () => assert.fail('不应读取系统代理');
+  const env = { https_proxy: 'http://env:1' };
+
+  assert.equal(resolveProxy(env, 'darwin', unexpected).proxyEnv, env);
+  assert.deepEqual(resolveProxy({}, 'linux', unexpected), {});
+});
+
+test('unsupported or unreadable system proxy is reported', () => {
+  const broken = () => { throw new Error('boom'); };
+
+  assert.match(proxyOf('darwin', '<dictionary> {\n  ProxyAutoConfigEnable : 1\n}\n').warning, /PAC 或 SOCKS/);
+  assert.match(resolveProxy({}, 'win32', broken).warning, /读取系统代理失败/);
+});
+
+test('list explains offline and unknown accounts from a single usage query', async () => {
+  const home = makeTempHome();
+  writeAccounts(['a@example.com', 'b@example.com'].map((email) => normalizeAccount({
+    tokens: { id_token: makeJwt(email), access_token: makeAccessToken(864000), account_id: `account-${email}` },
+  })), { HOME: home });
+  const calls = [];
+  const usageFetch = async (url, options) => {
+    calls.push(url);
+    if (options.headers['ChatGPT-Account-Id'] === 'account-a@example.com') return { ok: false, status: 401 };
+    throw Object.assign(new TypeError('fetch failed'), { cause: { code: 'ECONNRESET' } });
+  };
+  const chunks = [];
+  const output = new Writable({ write(chunk, _, done) { chunks.push(chunk.toString()); done(); } });
+
+  await commands.listAccounts({ HOME: home, CX_PROGRESS: '0' }, output, { usageFetch });
+
+  assert.equal(calls.length, 2);
+  assert.match(chunks.join(''), /a@example\.com +离线/);
+  assert.match(chunks.join(''), /b@example\.com +未知（ECONNRESET）/);
+});
+
+test('vscode codex lookup skips non-Windows binaries on Windows', () => {
+  const { findVscodeCodex } = require('../src/codex');
+  const home = makeTempHome();
+  const binDir = path.join(home, '.vscode', 'extensions', 'openai.chatgpt-1.0.0-win32-x64', 'bin');
+  const linux = path.join(binDir, 'linux-x86_64', 'codex');
+  const windows = path.join(binDir, 'windows-x86_64', 'codex.exe');
+  for (const file of [linux, windows]) {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, '', { mode: 0o755 });
+  }
+
+  assert.equal(findVscodeCodex({ HOME: home, USERPROFILE: home }, 'win32'), windows);
+  assert.equal(findVscodeCodex({ HOME: home, USERPROFILE: home }, 'linux'), linux);
+});
+
+const tokenAuth = (email, lastRefresh, refreshToken) => ({
+  last_refresh: lastRefresh,
+  tokens: { id_token: makeJwt(email), access_token: makeAccessToken(864000), account_id: `account-${email}`, refresh_token: refreshToken },
+});
+const writeActive = (home, auth) => {
+  fs.mkdirSync(path.join(home, '.codex'), { recursive: true });
+  fs.writeFileSync(path.join(home, '.codex', 'auth.json'), JSON.stringify(auth));
+};
+const storedRefreshTokens = (home) => readAccounts({ HOME: home }).map((account) => account.auth.tokens.refresh_token);
+
+test('list adds the current login to an empty store', () => {
+  const home = makeTempHome();
+  writeAuthWithIdentity(path.join(home, '.codex'), { sub: 'no-email' }, { account_id: '6b17e1c8-0000' });
+
+  const result = runCli(['list'], { env: { HOME: home } });
+
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /已同步当前 Codex 账号：6b17e1c8/);
+  assert.deepEqual(readAccounts({ HOME: home }).map((account) => account.id), ['6b17e1c8']);
+});
+
+test('use keeps tokens renewed by Codex but never overwrites newer stored ones', () => {
+  const home = makeTempHome();
+  const env = { HOME: home };
+  const silent = new Writable({ write(chunk, _, done) { done(); } });
+  writeAccounts([
+    normalizeAccount(tokenAuth('a@example.com', '2026-01-01T00:00:00Z', 'a-old')),
+    normalizeAccount(tokenAuth('b@example.com', '2026-01-01T00:00:00Z', 'b')),
+  ], env);
+  writeActive(home, tokenAuth('a@example.com', '2026-02-01T00:00:00Z', 'a-renewed'));
+
+  commands.useAccount('2', env, silent);
+  assert.deepEqual(storedRefreshTokens(home), ['a-renewed', 'b']);
+
+  writeActive(home, tokenAuth('a@example.com', '2025-01-01T00:00:00Z', 'a-stale'));
+  commands.useAccount('a@example.com', env, silent);
+  assert.deepEqual(storedRefreshTokens(home), ['a-renewed', 'b']);
+  assert.match(fs.readFileSync(path.join(home, '.codex', 'auth.json'), 'utf8'), /a-renewed/);
+});
+
+test('remove refuses to delete the current account', () => {
+  const home = makeTempHome();
+  writeAccounts([normalizeAccount(tokenAuth('a@example.com', '2026-01-01T00:00:00Z', 'a'))], { HOME: home });
+  writeActive(home, tokenAuth('a@example.com', '2026-01-01T00:00:00Z', 'a'));
+
+  const result = runCli(['remove', '1'], { env: { HOME: home } });
+
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /不能删除当前生效账号/);
+  assert.equal(readAccounts({ HOME: home }).length, 1);
+});
+
+test('list skips an unrecognised login without storing it', () => {
+  const home = makeTempHome();
+  writeActive(home, { auth_mode: 'chatgpt' });
+
+  const result = runCli(['list'], { env: { HOME: home } });
+
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stderr, /当前登录态未同步/);
+  assert.deepEqual(readAccounts({ HOME: home }), []);
+});
+
+test('broken credential files are reported without echoing their content', () => {
+  for (const name of ['auth.json', 'codex-id.json']) {
+    for (const args of [['list'], ['use'], ['remove', '1']]) {
+      const home = makeTempHome();
+      writePersonalAccessTokenAccount(home, 'at-stored-token-000000');
+      fs.writeFileSync(path.join(home, '.codex', name), 'SECRETVALUE');
+
+      const result = runCli(args, { env: { HOME: home } });
+
+      assert.doesNotMatch(result.stdout + result.stderr, /SECRET/, `${name} ${args[0]}`);
+      if (result.status !== 0) assert.match(result.stderr, /不是有效的 JSON/);
+    }
+  }
+});
+
+test('a token login without email still counts as the stored account with email', () => {
+  const home = makeTempHome();
+  const token = 'at-shared-token-000000';
+  writeAccounts([normalizeAccount({ personal_access_token: token, email: 'a@example.com' })], { HOME: home });
+  writeActive(home, { personal_access_token: token });
+
+  const listed = runCli(['list'], { env: { HOME: home } });
+  const removed = runCli(['remove', 'a@example.com'], { env: { HOME: home } });
+
+  assert.match(listed.stdout, /1\*\s+a@example\.com/);
+  assert.match(removed.stderr, /不能删除当前生效账号/);
+  assert.equal(readAccounts({ HOME: home }).length, 1);
+});
+
+test('vscode codex lookup ignores binaries built for another system', () => {
+  const { findVscodeCodex } = require('../src/codex');
+  const home = makeTempHome();
+  const file = path.join(home, '.vscode', 'extensions', 'openai.chatgpt-1.0.0', 'bin', 'linux-x86_64', 'codex');
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, '', { mode: 0o755 });
+
+  assert.equal(findVscodeCodex({ HOME: home }, 'darwin'), '');
+  assert.equal(findVscodeCodex({ HOME: home }, 'linux'), file);
+});
+
+const patAuth = (token, email) => ({ personal_access_token: token, ...(email ? { email } : {}) });
+const sink = () => {
+  const chunks = [];
+  const stream = new Writable({ write(chunk, _, done) { chunks.push(chunk.toString()); done(); } });
+  stream.text = () => chunks.join('');
+  return stream;
+};
+const readActive = (home) => JSON.parse(fs.readFileSync(path.join(home, '.codex', 'auth.json'), 'utf8'));
+// 访问令牌的额度接口会带回邮箱；普通登录态不带。
+const usageWithEmail = (emails) => async (_, options) => ({
+  ok: true,
+  json: async () => ({
+    email: emails[options.headers.Authorization.slice(7)],
+    plan_type: 'team',
+    rate_limit: { primary_window: { used_percent: 10, limit_window_seconds: 18000 } },
+  }),
+});
+
+test('list numbers rows in the stored order after a token gains its email', async () => {
+  const home = makeTempHome();
+  const env = { HOME: home, CX_PROGRESS: '0' };
+  writeAccounts([
+    normalizeAccount(patAuth('at-unnamed-token-zzzzzz')),
+    normalizeAccount(patAuth('at-named-token-000000', 'm@example.com')),
+  ], env);
+  const output = sink();
+
+  await commands.listAccounts(env, output, { usageFetch: usageWithEmail({ 'at-unnamed-token-zzzzzz': 'a@example.com' }) });
+
+  const listed = [...output.text().matchAll(/^\d\*?\s+(\S+)/gm)].map((match) => match[1]);
+  assert.deepEqual(listed, readAccounts(env).map((account) => account.id));
+});
+
+test('adding a stored token again keeps one account', async () => {
+  const home = makeTempHome();
+  const env = { HOME: home };
+  writeAccounts([normalizeAccount(patAuth('at-same-token-000000'))], env);
+
+  await commands.addPersonalAccessToken('at-same-token-000000', env, sink(), { usageFetch: usageWithEmail({ 'at-same-token-000000': 'a@example.com' }) });
+
+  assert.deepEqual(readAccounts(env).map((account) => account.id), ['a@example.com']);
+});
+
+
+const workspaceAuth = (email, workspace, lastRefresh = '2026-01-01T00:00:00Z') => ({
+  last_refresh: lastRefresh,
+  tokens: { id_token: makeJwt(email), access_token: makeAccessToken(864000), account_id: workspace, refresh_token: `r-${workspace}` },
+});
+const storedWorkspaces = (home) => readAccounts({ HOME: home }).map((account) => account.auth.tokens.account_id);
+
+test('each workspace of one email is stored and listed separately', () => {
+  const home = makeTempHome();
+  writeAccounts([normalizeAccount(workspaceAuth('a@example.com', 'aaaaaaaa-personal'))], { HOME: home });
+  writeActive(home, workspaceAuth('a@example.com', 'bbbbbbbb-business', '2026-02-01T00:00:00Z'));
+
+  const result = runCli(['list'], { env: { HOME: home } });
+
+  assert.deepEqual(storedWorkspaces(home), ['aaaaaaaa-personal', 'bbbbbbbb-business']);
+  assert.match(result.stdout, /1\s+a@example\.com \(aaaaaaaa\)/);
+  assert.match(result.stdout, /2\*\s+a@example\.com \(bbbbbbbb\)/);
+});
+
+test('an ambiguous email is rejected and number or short id picks one workspace', () => {
+  const home = makeTempHome();
+  writeAccounts(['aaaaaaaa-personal', 'bbbbbbbb-business', 'cccccccc-team'].map((workspace) => {
+    return normalizeAccount(workspaceAuth('a@example.com', workspace));
+  }), { HOME: home });
+
+  const ambiguous = runCli(['remove', 'a@example.com'], { env: { HOME: home } });
+  assert.equal(ambiguous.status, 1);
+  assert.match(ambiguous.stderr, /匹配到多个账号.*1 a@example\.com \(aaaaaaaa\)/);
+  assert.equal(storedWorkspaces(home).length, 3);
+
+  assert.equal(runCli(['use', 'bbbbbbbb'], { env: { HOME: home } }).status, 0);
+  assert.equal(readActive(home).tokens.account_id, 'bbbbbbbb-business');
+
+  assert.equal(runCli(['remove', '1'], { env: { HOME: home } }).status, 0);
+  assert.deepEqual(storedWorkspaces(home), ['bbbbbbbb-business', 'cccccccc-team']);
+});
+
+test('auto switch can move to another workspace of the same email', async () => {
+  const home = makeTempHome();
+  const env = { HOME: home, CX_PROGRESS: '0' };
+  writeAccounts(['aaaaaaaa-full', 'bbbbbbbb-free'].map((workspace) => {
+    return normalizeAccount(workspaceAuth('a@example.com', workspace));
+  }), env);
+  writeActive(home, workspaceAuth('a@example.com', 'aaaaaaaa-full'));
+  const originalLoadUsage = usage.loadUsage;
+  usage.loadUsage = async (accounts) => accounts.map((account, i) => {
+    return { key: account.key, plan: 'team', next_used: i === 0 ? 100 : 10, total_used: 10 };
+  });
+
+  try {
+    await commands.useDefaultAccount(env, sink());
+  } finally {
+    usage.loadUsage = originalLoadUsage;
+  }
+
+  assert.equal(readActive(home).tokens.account_id, 'bbbbbbbb-free');
+});
+
+test('an access token and a login sharing an email stay separate', async () => {
+  const home = makeTempHome();
+  const env = { HOME: home, CX_PROGRESS: '0' };
+  writeAccounts([normalizeAccount(workspaceAuth('a@example.com', 'aaaaaaaa-personal'))], env);
+  writeActive(home, patAuth('at-current-token-000000'));
+  const output = sink();
+
+  await commands.listAccounts(env, output, { usageFetch: usageWithEmail({ 'at-current-token-000000': 'a@example.com' }) });
+
+  assert.equal(readAccounts(env).length, 2);
+  assert.equal(output.text().match(/\*/g).length, 1);
+  assert.match(output.text(), /\*\s+a@example\.com \(pat-n-000000\)/);
+});
+
+const collect = (chunks) => new Writable({ write(chunk, _, done) { chunks.push(chunk.toString()); done(); } });
+const apiKeyAuth = { auth_mode: 'apikey', OPENAI_API_KEY: 'sk-test-ABCD1234' };
+const okUsage = async () => ({
+  ok: true,
+  json: async () => ({ plan_type: 'plus', rate_limit: { primary_window: { used_percent: 1, limit_window_seconds: 18000 } } }),
+});
+
+test('an API key login is synced, listed and survives switching away and back', async () => {
+  const home = makeTempHome();
+  const env = { HOME: home, CX_PROGRESS: '0', NO_COLOR: '1' };
+  writeAccounts([normalizeAccount(tokenAuth('a@example.com', '2026-01-01T00:00:00Z', 'a'))], env);
+  writeActive(home, apiKeyAuth);
+  const chunks = [];
+
+  await commands.listAccounts(env, collect(chunks), { usageFetch: okUsage });
+  assert.match(chunks.join(''), /key-ABCD1234 +API Key/);
+  assert.ok(!chunks.join('').includes(apiKeyAuth.OPENAI_API_KEY));
+
+  commands.useAccount('a@example.com', env, collect(chunks));
+  assert.ok(readActive(home).tokens);
+  commands.useAccount('key-ABCD1234', env, collect(chunks));
+  assert.deepEqual(readActive(home), apiKeyAuth);
+});
+
+test('auto switch neither leaves nor picks an API key account', async (t) => {
+  const home = makeTempHome();
+  const env = { HOME: home, CX_PROGRESS: '0' };
+  const stored = tokenAuth('a@example.com', '2026-01-01T00:00:00Z', 'a');
+  writeAccounts([normalizeAccount(stored)], env);
+  writeActive(home, apiKeyAuth);
+  const fetchMock = t.mock.method(globalThis, 'fetch', okUsage);
+  const chunks = [];
+
+  await commands.useDefaultAccount(env, collect(chunks));
+  assert.deepEqual(readActive(home), apiKeyAuth);
+  assert.equal(fetchMock.mock.callCount(), 0);
+
+  writeActive(home, stored);
+  fetchMock.mock.mockImplementation(async () => ({
+    ok: true,
+    json: async () => ({ plan_type: 'plus', rate_limit: { primary_window: { used_percent: 100, limit_window_seconds: 18000 } } }),
+  }));
+  await commands.useDefaultAccount(env, collect(chunks));
+  assert.equal(readAccounts(env).length, 2);
+  assert.match(chunks.join(''), /没有 available 替代账号/);
+  assert.deepEqual(readActive(home), stored);
+});
+
+test('auto switch keeps the current account when its usage is unknown', async (t) => {
+  const home = makeTempHome();
+  const env = { HOME: home, CX_PROGRESS: '0' };
+  const current = tokenAuth('a@example.com', '2026-01-01T00:00:00Z', 'a');
+  writeAccounts([current, tokenAuth('b@example.com', '2026-01-01T00:00:00Z', 'b')].map(normalizeAccount), env);
+  writeActive(home, current);
+  t.mock.method(globalThis, 'fetch', async (url, options) => (
+    options.headers['ChatGPT-Account-Id'] === 'account-a@example.com' ? { ok: false, status: 500 } : okUsage()
+  ));
+  const chunks = [];
+
+  await commands.useDefaultAccount(env, collect(chunks));
+
+  assert.match(chunks.join(''), /额度未知（500）.*未切换账号/);
+  assert.deepEqual(readActive(home), current);
+});
+
+test('a token with illegal characters is rejected without echoing it', async () => {
+  const home = makeTempHome();
+  await assert.rejects(
+    () => commands.addPersonalAccessToken('at-SECRET1\nSECRET2', { HOME: home }, collect([])),
+    (error) => /非法字符/.test(error.message) && !error.message.includes('SECRET'),
+  );
+  assert.deepEqual(readAccounts({ HOME: home }), []);
+});
+
+test('only an sk- key without login tokens counts as an API key account', () => {
+  const apiKey = apiKeyAuth.OPENAI_API_KEY;
+
+  assert.equal(normalizeAccount({ OPENAI_API_KEY: apiKey, tokens: {} }).isApiKey, true);
+  const login = normalizeAccount({ ...tokenAuth('a@example.com', '2026-01-01T00:00:00Z', 'a'), OPENAI_API_KEY: apiKey });
+  assert.equal(login.isApiKey, false);
+  assert.throws(() => normalizeAccount({ OPENAI_API_KEY: 'other-ABCD1234' }), /未能从 auth.json/);
+});
+
+test('add rejects anything but an at- token without sending it', async () => {
+  const home = makeTempHome();
+  const usageFetch = async () => assert.fail('不应发出请求');
+  const add = (token) => commands.addPersonalAccessToken(token, { HOME: home }, collect([]), { usageFetch });
+
+  await assert.rejects(() => add(apiKeyAuth.OPENAI_API_KEY), /不接受 API Key/);
+  await assert.rejects(() => add('Bearer other-ABCD1234'), /应以 at- 开头/);
+  assert.deepEqual(readAccounts({ HOME: home }), []);
+});
+
+test('use never overwrites a login it could not store', async () => {
+  for (const content of ['{"auth_mode":"other"}', '{broken']) {
+    const home = makeTempHome();
+    const env = { HOME: home, CX_PROGRESS: '0' };
+    writeAccounts([normalizeAccount(tokenAuth('a@example.com', '2026-01-01T00:00:00Z', 'a'))], env);
+    const authFile = path.join(home, '.codex', 'auth.json');
+    fs.writeFileSync(authFile, content);
+
+    const result = runCli(['use', '1'], { env: { HOME: home } });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /未切换账号/);
+    await assert.rejects(() => commands.useDefaultAccount(env, collect([])), /未切换账号/);
+    assert.equal(fs.readFileSync(authFile, 'utf8'), content);
+  }
+});
+
+test('usage with a plan but no quota windows is unknown', () => {
+  assert.equal(usage.getAccountUsageState({ plan: 'plus', next_used: null, total_used: null }), ACCOUNT_USAGE_STATES.UNKNOWN);
+  assert.equal(usage.getAccountUsageState({ plan: 'free' }), ACCOUNT_USAGE_STATES.UNKNOWN);
+});
+
+test('a SOCKS proxy variable is reported instead of silently ignored', () => {
+  const result = resolveProxy({ HTTPS_PROXY: 'socks5://127.0.0.1:1080' }, 'linux');
+
+  assert.match(result.warning, /SOCKS/);
+  assert.equal(result.proxyEnv, undefined);
 });

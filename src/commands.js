@@ -3,17 +3,16 @@ const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const { findCodexBin } = require('./codex');
 const {
-  assertNotSymlink,
   ensureDir,
-  ensureReadableFile,
   getAccountsFile,
   getCodexHome,
   writeFileAtomically,
 } = require('./paths');
 const {
+  accountLabel,
   currentAccount,
-  currentSlotLabel,
   displayAccount,
+  findLogin,
   normalizeAccount,
   readAccounts,
   removeAccountEntry,
@@ -29,35 +28,39 @@ const term = require('./terminal');
 const TOTAL_RESET_TIME_THRESHOLD_SECONDS = 24 * 60 * 60;
 const PERSONAL_TOKEN_PREFIX = /^Bearer\s+/i;
 
-// init 先做环境预检，失败时暴露真实缺失项而不是继续写账号库。
-const runInitChecks = (env = process.env) => {
-  findCodexBin(env);
-  const codexHome = getCodexHome(env);
-  const authPath = path.join(codexHome, 'auth.json');
-  if (!fs.existsSync(codexHome)) throw new Error(`Codex 目录不存在：${codexHome}`);
-  assertNotSymlink(codexHome, '拒绝读取符号链接目录');
-  ensureReadableFile(authPath);
-};
-
-const syncCurrentAccount = (env = process.env, output = process.stdout) => {
-  const { account, overwritten } = upsertAccount(readAuth(getCodexHome(env)), env);
-  if (overwritten) {
-    output.write(`账号已存在：${displayAccount(account)}，已更新：${getAccountsFile(env)}\n`);
-    return;
-  }
-  output.write(`已同步当前 Codex 账号：${displayAccount(account)}，已写入：${getAccountsFile(env)}\n`);
-};
-
 const writeCurrentAuth = (auth, env = process.env) => {
   const authPath = path.join(getCodexHome(env), 'auth.json');
   writeFileAtomically(authPath, `${JSON.stringify(auth, null, 2)}\n`);
   return authPath;
 };
 
-const initAccounts = (env = process.env, output = process.stdout) => {
-  runInitChecks(env);
-  output.write('环境检查通过，');
-  syncCurrentAccount(env, output);
+const refreshedAt = (auth) => Date.parse(auth.last_refresh) || 0;
+
+// list / use 前把 Codex 当前登录态收进账号库，避免切走时丢掉它续期得到的新令牌。
+// 登录态存在但读不懂时返回 false。
+const syncCurrentAccount = (env = process.env, output = process.stdout, errOutput = process.stderr) => {
+  let current;
+  try {
+    const auth = readAuth(getCodexHome(env));
+    if (!auth) return true;
+    current = normalizeAccount(auth);
+  } catch (error) {
+    errOutput.write(`当前登录态未同步：${error.message}\n`);
+    return false;
+  }
+  const stored = findLogin(readAccounts(env), current);
+  // 只用更新的登录态覆盖，避免冲掉刚用 add 写入账号库的新令牌。
+  if (stored && refreshedAt(current.auth) <= refreshedAt(stored.auth)) return true;
+  const { account } = upsertAccount(current.auth, env);
+  if (!stored) output.write(`已同步当前 Codex 账号：${accountLabel(account, readAccounts(env))}\n`);
+  return true;
+};
+
+// 切换会覆盖 auth.json，没能入库的登录态一旦覆盖就找不回来。
+const syncBeforeSwitch = (env, output) => {
+  if (syncCurrentAccount(env, output)) return;
+  const authPath = path.join(getCodexHome(env), 'auth.json');
+  throw new Error(`为避免丢失当前登录态，未切换账号；请先备份或删除 ${authPath}`);
 };
 
 // 清理登录中断遗留的临时目录，只处理 `.login.*` 且跳过符号链接。
@@ -71,25 +74,34 @@ const removeLoginTempDirs = (env = process.env) => {
   }
 };
 
-const useAccount = (selector, env = process.env, output = process.stdout) => {
-  const account = resolveAccount(selector, env);
-  if (!account) throw new Error(`账号不存在：${selector}`);
+const activateAccount = (account, env = process.env, output = process.stdout) => {
   ensureDir(getCodexHome(env));
   const authPath = writeCurrentAuth(account.auth, env);
-  output.write(`已切换 Codex 账号：${displayAccount(account)}，已更新：${authPath}；VS Code Codex 可能需要 Reload Window 或重启 VS Code 后生效。\n`);
+  output.write(`已切换 Codex 账号：${accountLabel(account, readAccounts(env))}，已更新：${authPath}；VS Code Codex 可能需要 Reload Window 或重启 VS Code 后生效。\n`);
 };
 
-const removeAccountFromStore = (account, message, env = process.env, output = process.stdout) => {
-  const accountLabel = displayAccount(account);
-  removeAccountEntry(account, env);
-  removeLoginTempDirs(env);
-  output.write(`${message}：${accountLabel}\n`);
+const useAccount = (selector, env = process.env, output = process.stdout) => {
+  // 先按同步前的列表解析序号，与用户上次看到的编号一致。
+  const selected = resolveAccount(selector, env);
+  syncBeforeSwitch(env, output);
+  const account = selected
+    ? findLogin(readAccounts(env), selected)
+    : resolveAccount(selector, env);
+  if (!account) throw new Error(`账号不存在：${selector}`);
+  activateAccount(account, env, output);
 };
 
 const removeAccount = (selector, env = process.env, output = process.stdout) => {
   const account = resolveAccount(selector, env);
   if (!account) throw new Error(`账号不存在：${selector}`);
-  removeAccountFromStore(account, '已删除账号', env, output);
+  const current = currentAccount(env);
+  const label = accountLabel(account, readAccounts(env));
+  if (current && current.key === account.key) {
+    throw new Error(`不能删除当前生效账号：${label}，请先用 cid use 切换到其他账号`);
+  }
+  removeAccountEntry(account, env);
+  removeLoginTempDirs(env);
+  output.write(`已删除账号：${label}\n`);
 };
 
 const writeEmptyAccountsMessage = (env = process.env, output = process.stdout) => {
@@ -106,54 +118,6 @@ const formatCodexLoginFailure = (codexBin, result) => {
   if (result.error) details.push(`错误信息：${result.error.message}`);
   details.push(`请先单独运行确认 Codex CLI 可登录：${codexBin} login`);
   return details.join('\n');
-};
-
-// 批量删除只处理探活确认离线的账号，每个账号仍逐个交互确认。
-const removeOfflineAccounts = async (
-  env = process.env,
-  output = process.stdout,
-  input = process.stdin,
-  errOutput = process.stderr,
-) => {
-  ensureDir(getCodexHome(env));
-  removeLoginTempDirs(env);
-  const accounts = readAccounts(env);
-  if (accounts.length === 0) {
-    writeEmptyAccountsMessage(env, output);
-    return;
-  }
-
-  let removed = 0;
-  let abortedReason = '';
-  for (const [index, account] of accounts.entries()) {
-    const accountLabel = displayAccount(account);
-    const status = await term.withProgress(
-      `正在检测账号 ${index + 1}/${accounts.length}：${accountLabel}`,
-      () => usage.probeAccountStatus(account),
-      env,
-    );
-    if (status === 'unknown') {
-      errOutput.write(`无法确认账号在线状态，已跳过：${accountLabel}\n`);
-      continue;
-    }
-    if (status !== 'offline') continue;
-    let confirmed = false;
-    try {
-      confirmed = await term.confirmRemoval(accountLabel, input, output);
-    } catch (error) {
-      abortedReason = error && error.message ? error.message : String(error);
-      break;
-    }
-    if (!confirmed) continue;
-    removeAccountFromStore(account, '已删除离线账号', env, output);
-    removed += 1;
-  }
-  if (removed > 0) output.write(`本次共删除离线账号：${removed}\n`);
-  else if (!abortedReason) output.write('没有离线账号可删除\n');
-  if (abortedReason) {
-    // 已删账号摘要先写到 stdout，再抛错让 main 设非零退出码。
-    throw new Error(`${abortedReason}（已删除 ${removed} 个，剩余离线账号未处理）`);
-  }
 };
 
 // Windows 下 `.cmd/.bat` 不能直接 spawn，需要走 cmd.exe 包装。
@@ -204,6 +168,12 @@ const addAccount = async (env = process.env, output = process.stdout) => {
 const normalizePersonalAccessToken = (token) => {
   const value = String(token || '').trim().replace(PERSONAL_TOKEN_PREFIX, '').trim();
   if (!value) throw new Error('缺少访问令牌');
+  // 必须在发请求前拦下：非法请求头的报错会带出完整令牌。
+  if (!/^[\x21-\x7e]+$/.test(value)) throw new Error('访问令牌含空白或非法字符');
+  if (value.startsWith('sk-')) {
+    throw new Error('cid add 不接受 API Key；请用 Codex 以 Key 登录后运行 cid list 同步');
+  }
+  if (!value.startsWith('at-')) throw new Error('访问令牌应以 at- 开头');
   return value;
 };
 
@@ -221,18 +191,28 @@ const addPersonalAccessToken = async (token, env = process.env, output = process
 };
 
 // 当前账号进入 limited/cooling/offline 后，才尝试切到第一个 available 账号。
+// API Key 账号按量计费且没有额度数据：既不自动切走，也不会被自动选中。
 const useDefaultAccount = async (env = process.env, output = process.stdout) => {
+  syncBeforeSwitch(env, output);
   const accounts = readAccounts(env);
   if (accounts.length === 0) {
     writeEmptyAccountsMessage(env, output);
     return;
   }
+  const activeAccount = currentAccount(env);
+  if (activeAccount && activeAccount.isApiKey) {
+    output.write(`当前是 API Key 账号，不自动切换：${displayAccount(activeAccount)}，未切换账号。\n`);
+    return;
+  }
   const usageResults = await term.withProgress('正在查询账号额度...', () => usage.loadUsage(accounts), env);
   if (!usage.hasUsageData(usageResults)) throw new Error('无法查询账号额度，未切换账号');
-  const activeAccount = currentAccount(env);
-  const currentKey = activeAccount ? activeAccount.id : '';
+  const currentKey = activeAccount ? activeAccount.key : '';
   if (activeAccount && !usage.accountShouldAutoSwitch(usageResults, currentKey)) {
-    output.write(`当前 Codex 账号状态无需自动切换：${displayAccount(activeAccount)}，未切换账号。\n`);
+    const item = usage.usageFor(usageResults, currentKey);
+    const reason = usage.getAccountUsageState(item) === usage.ACCOUNT_USAGE_STATES.UNKNOWN
+      ? `额度${describeFailure(item).text}`
+      : '状态无需自动切换';
+    output.write(`当前 Codex 账号${reason}：${displayAccount(activeAccount)}，未切换账号。\n`);
     return;
   }
   const next = await term.withProgress(
@@ -247,11 +227,10 @@ const useDefaultAccount = async (env = process.env, output = process.stdout) => 
     }
     throw new Error('没有找到 available 账号，未切换账号');
   }
-  useAccount(next.id, env, output);
+  activateAccount(next, env, output);
 };
 
-const getUsageRowColor = ({ isOffline, planLabel, nextUsed, totalUsed, nextPercent, totalPercent }) => {
-  if (isOffline) return 'lightRed';
+const getUsageRowColor = ({ planLabel, nextUsed, totalUsed, nextPercent, totalPercent }) => {
   if (planLabel === 'Free' || nextPercent === '-') {
     if (totalUsed >= 100 || totalPercent === '0%') return 'gray';
     if (totalUsed >= 97) return 'lightYellow';
@@ -264,42 +243,9 @@ const getUsageRowColor = ({ isOffline, planLabel, nextUsed, totalUsed, nextPerce
 
 const findFirstAvailableAccount = (accounts, usageResults, currentKey = '') => {
   return accounts.find((account) => {
-    if (account.id === currentKey) return false;
-    return usage.accountIsAvailableForAutoSwitch(usageResults, account.id);
+    if (account.key === currentKey) return false;
+    return usage.accountIsAvailableForAutoSwitch(usageResults, account.key);
   });
-};
-
-const lightStatusLabel = (account) => {
-  return account && account.auth ? '已登录' : '未登录';
-};
-
-// 组装列表行数据；已有 Usage 数据时不再额外探活。
-const buildAccountRow = async (account, index, total, activeLabel, usageResults, env) => {
-  const localLabel = displayAccount(account);
-  const item = usage.usageFor(usageResults, account.id) || {};
-  const accountLabel = item.email || localLabel;
-  const key = account.id;
-  let status = lightStatusLabel(account);
-  let isOffline = false;
-  const isCurrent = Boolean(activeLabel && localLabel === activeLabel);
-
-  if (status === '已登录' && !usage.usageAvailableForAccount(usageResults, key)) {
-    const probeStatus = await term.withProgress(`正在探活账号 ${index}/${total}：${accountLabel}`, () => usage.probeAccountStatus(account), env);
-    if (probeStatus === 'offline') {
-      status = '离线';
-      isOffline = true;
-    } else if (probeStatus === 'unknown') {
-      status = '未知';
-    }
-  }
-
-  return { account: accountLabel, isCurrent, isOffline, key, status, indexDisplay: term.formatListIndex(index, isCurrent) };
-};
-
-const loadAccountRows = async (accounts, activeLabel, usageResults, env = process.env) => {
-  return Promise.all(accounts.map((account, index) => {
-    return buildAccountRow(account, index + 1, accounts.length, activeLabel, usageResults, env);
-  }));
 };
 
 const getTotalResetMode = (resetAt) => {
@@ -321,26 +267,36 @@ const buildUsageColumns = (item) => {
   return { nextColumn, nextPercent, planLabel, totalColumn, totalPercent };
 };
 
-const renderUsageRow = (row, item, accountWidth, output = process.stdout) => {
+// 没拿到额度时直接根据这次查询结果说明状态，不再重复请求。
+const describeFailure = (item) => {
+  if (usage.getAccountUsageState(item) === usage.ACCOUNT_USAGE_STATES.OFFLINE) return { text: '离线', isOffline: true };
+  return { text: item.error ? `未知（${item.error}）` : '未知（无额度数据）', isOffline: false };
+};
+
+const renderRow = (name, index, isCurrent, item, accountWidth, output = process.stdout) => {
+  const prefix = `${term.pad(term.formatListIndex(index, isCurrent), term.INDEX_WIDTH)} ${term.pad(name, accountWidth)}`;
+  if (item && item.isApiKey) {
+    term.printRow(`${prefix} API Key`, { isCurrent, color: '' }, output);
+    return;
+  }
+  if (!usage.hasUsageFields(item)) {
+    const { text, isOffline } = describeFailure(item);
+    term.printRow(`${prefix} ${text}`, { isCurrent, color: isOffline ? 'lightRed' : '' }, output);
+    return;
+  }
   const { nextColumn, nextPercent, planLabel, totalColumn, totalPercent } = buildUsageColumns(item);
-  const statusColor = getUsageRowColor({
-    isOffline: row.isOffline,
+  const color = getUsageRowColor({
     nextPercent,
     nextUsed: item.next_used,
     planLabel,
     totalPercent,
     totalUsed: item.total_used,
   });
-  const line = `${term.pad(row.indexDisplay, term.INDEX_WIDTH)} ${term.pad(row.account, accountWidth)} ${term.pad(planLabel, term.PLAN_WIDTH)} ${term.pad(nextColumn, term.USAGE_WIDTH)} ${term.pad(totalColumn, term.USAGE_WIDTH)}`;
-  term.printRow(line, { isCurrent: row.isCurrent, color: statusColor }, output);
+  const line = `${prefix} ${term.pad(planLabel, term.PLAN_WIDTH)} ${term.pad(nextColumn, term.USAGE_WIDTH)} ${term.pad(totalColumn, term.USAGE_WIDTH)}`;
+  term.printRow(line, { isCurrent, color }, output);
 };
 
-const renderStatusRow = (row, accountWidth, output = process.stdout) => {
-  const line = `${term.pad(row.indexDisplay, term.INDEX_WIDTH)} ${term.pad(row.account, accountWidth)} ${term.pad(row.status, term.STATUS_WIDTH)}`;
-  term.printRow(line, { isCurrent: row.isCurrent, color: row.isOffline ? 'lightRed' : '' }, output);
-};
-
-const refreshAccountForList = async (account, activeLabel, env, services, errOutput) => {
+const refreshAccountForList = async (account, activeKey, env, services, errOutput) => {
   if (!tokenExpiresSoon(account.auth)) return { account, refreshedCurrent: false, changed: false };
   try {
     const nextAuth = await refreshAuth(account.auth, services.refreshFetch);
@@ -349,7 +305,7 @@ const refreshAccountForList = async (account, activeLabel, env, services, errOut
     return {
       account: next,
       changed: true,
-      refreshedCurrent: displayAccount(account) === activeLabel,
+      refreshedCurrent: account.key === activeKey,
     };
   } catch (error) {
     const message = error && error.message ? error.message : String(error);
@@ -358,10 +314,10 @@ const refreshAccountForList = async (account, activeLabel, env, services, errOut
   }
 };
 
-const refreshAccountsForList = async (accounts, activeLabel, env = process.env, services = {}) => {
+const refreshAccountsForList = async (accounts, activeKey, env = process.env, services = {}) => {
   const errOutput = services.errOutput || process.stderr;
   const results = await Promise.all(accounts.map((account) => {
-    return refreshAccountForList(account, activeLabel, env, services, errOutput);
+    return refreshAccountForList(account, activeKey, env, services, errOutput);
   }));
   if (!results.some((result) => result.changed)) return accounts;
 
@@ -372,60 +328,57 @@ const refreshAccountsForList = async (accounts, activeLabel, env = process.env, 
   return refreshed;
 };
 
-const syncPersonalAccessTokenEmails = (accounts, usageResults, activeLabel, env = process.env) => {
+const syncPersonalAccessTokenEmails = (accounts, usageResults, activeKey, env = process.env) => {
   let activeAuth = null;
   let changed = false;
   const synced = accounts.map((account) => {
-    const item = usage.usageFor(usageResults, account.id);
+    const item = usage.usageFor(usageResults, account.key);
     if (!item || !item.email || account.email || !account.auth.personal_access_token) return account;
     const next = normalizeAccount({ ...account.auth, email: item.email });
-    item.key = next.id;
     changed = true;
-    if (displayAccount(account) === activeLabel) activeAuth = next.auth;
+    if (account.key === activeKey) activeAuth = next.auth;
     return next;
   });
   if (!changed) return accounts;
 
   writeAccounts(synced, env);
   if (activeAuth) writeCurrentAuth(activeAuth, env);
-  return synced;
+  // 账号库写入时会重新排序，按落盘顺序显示，保证编号与 use / remove 一致。
+  return readAccounts(env);
 };
 
 const listAccounts = async (env = process.env, output = process.stdout, services = {}) => {
   ensureDir(getCodexHome(env));
-  const activeLabel = currentSlotLabel(env);
+  // 必须先同步再续期：Codex 可能已经轮换过 refresh_token。
+  syncCurrentAccount(env, output, services.errOutput || process.stderr);
+  const activeKey = currentAccount(env)?.key;
   const accounts = await term.withProgress('正在刷新登录态...', () => {
-    return refreshAccountsForList(readAccounts(env), activeLabel, env, services);
+    return refreshAccountsForList(readAccounts(env), activeKey, env, services);
   }, env);
   const usageResults = await term.withProgress('正在查询账号额度...', () => {
     return usage.loadUsage(accounts, services.usageFetch);
   }, env);
-  const syncedAccounts = syncPersonalAccessTokenEmails(accounts, usageResults, activeLabel, env);
-  const hasUsage = usage.hasUsageData(usageResults);
-  const rows = await loadAccountRows(syncedAccounts, activeLabel, usageResults, env);
-  const accountWidth = Math.max('Account'.length, ...rows.map((r) => r.account.length));
+  const syncedAccounts = syncPersonalAccessTokenEmails(accounts, usageResults, activeKey, env);
+  const names = syncedAccounts.map((account) => accountLabel(account, syncedAccounts));
+  const accountWidth = Math.max('Account'.length, ...names.map((name) => name.length));
 
-  const header = hasUsage
-    ? `${term.pad('No.', term.INDEX_WIDTH)} ${term.pad('Account', accountWidth)} ${term.pad('Plan', term.PLAN_WIDTH)} ${term.pad('Next', term.USAGE_WIDTH)} ${term.pad('Total', term.USAGE_WIDTH)}`
-    : `${term.pad('No.', term.INDEX_WIDTH)} ${term.pad('Account', accountWidth)} ${term.pad('Status', term.STATUS_WIDTH)}`;
+  const header = `${term.pad('No.', term.INDEX_WIDTH)} ${term.pad('Account', accountWidth)} ${term.pad('Plan', term.PLAN_WIDTH)} ${term.pad('Next', term.USAGE_WIDTH)} ${term.pad('Total', term.USAGE_WIDTH)}`;
   output.write(`${term.bold(header, env, output)}\n`);
 
-  for (const row of rows) {
-    const item = usage.usageFor(usageResults, row.key) || {};
-    if (hasUsage) renderUsageRow(row, item, accountWidth, output);
-    else renderStatusRow(row, accountWidth, output);
-  }
-  if (rows.length === 0) writeEmptyAccountsMessage(env, output);
+  const currentKey = currentAccount(env)?.key;
+  syncedAccounts.forEach((account, i) => {
+    const item = account.isApiKey ? account : usage.usageFor(usageResults, account.key);
+    renderRow(names[i], i + 1, account.key === currentKey, item, accountWidth, output);
+  });
+  if (syncedAccounts.length === 0) writeEmptyAccountsMessage(env, output);
 };
 
 module.exports = {
   addAccount,
   addPersonalAccessToken,
   getUsageRowColor,
-  initAccounts,
   listAccounts,
   removeAccount,
-  removeOfflineAccounts,
   useAccount,
   useDefaultAccount,
 };

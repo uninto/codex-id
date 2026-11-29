@@ -1,6 +1,6 @@
 const fs = require('node:fs');
 const path = require('node:path');
-const { assertNotSymlink } = require('./paths');
+const { assertNotSymlink, readJsonFile } = require('./paths');
 
 const decodeBase64Url = (value) => {
   const normalized = value.replace(/-/g, '+').replace(/_/g, '/');
@@ -14,7 +14,7 @@ const readAuth = (homeDir) => {
   if (!fs.existsSync(authPath)) return null;
   assertNotSymlink(homeDir, '拒绝读取符号链接目录');
   assertNotSymlink(authPath, '拒绝读取符号链接文件');
-  return JSON.parse(fs.readFileSync(authPath, 'utf8'));
+  return readJsonFile(authPath);
 };
 
 const readIdTokenPayloadFromAuth = (auth) => {
@@ -40,10 +40,20 @@ const decodeShortAccountIdFromAuth = (auth) => {
   return typeof accountId === 'string' && accountId.length >= 8 ? accountId.slice(0, 8) : '';
 };
 
+const secretLabel = (prefix, secret) => {
+  if (typeof secret !== 'string' || secret.length < 8) return '';
+  return `${prefix}-${secret.slice(-8).replace(/^[-_]+/, '')}`;
+};
+
 const decodePersonalAccessTokenLabelFromAuth = (auth) => {
-  const token = auth && auth.personal_access_token;
-  if (typeof token !== 'string' || token.length < 8) return '';
-  return `pat-${token.slice(-8).replace(/^[-_]+/, '')}`;
+  return secretLabel('pat', auth && auth.personal_access_token);
+};
+
+// 普通登录的 auth.json 也可能带 OPENAI_API_KEY，没有登录令牌和访问令牌才算 API Key 账号。
+const readApiKey = (auth) => {
+  if (!auth || auth.personal_access_token || (auth.tokens && auth.tokens.access_token)) return '';
+  const key = auth.OPENAI_API_KEY;
+  return typeof key === 'string' && key.startsWith('sk-') ? key : '';
 };
 
 // 优先展示邮箱；缺少邮箱时退回 account_id 或 personal_access_token 短标识。
@@ -60,5 +70,7 @@ module.exports = {
   decodeBase64Url,
   decodePersonalAccessTokenLabelFromAuth,
   decodeShortAccountIdFromAuth,
+  readApiKey,
   readAuth,
+  secretLabel,
 };

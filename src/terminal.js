@@ -1,9 +1,6 @@
-const readline = require('node:readline/promises');
-
 const INDEX_WIDTH = 4;
 const PLAN_WIDTH = 8;
 const USAGE_WIDTH = 14;
-const STATUS_WIDTH = 10;
 const PROGRESS_INTERVAL_MS = 120;
 const PROGRESS_FRAMES = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 
@@ -59,26 +56,6 @@ const formatResetTime = (resetAt, mode = 'time') => {
 
 const formatListIndex = (index, isCurrent) => {
   return isCurrent ? `${index}*` : String(index);
-};
-
-// 删除离线账号必须由交互终端确认，避免脚本环境误删。
-const confirmRemoval = async (
-  account,
-  input = process.stdin,
-  output = process.stdout,
-) => {
-  if (!input.isTTY) throw new Error('删除离线账号需要交互式终端确认');
-  output.write(`检测到离线账号：${account}\n`);
-  const rl = readline.createInterface({ input, output });
-  const answer = await rl.question('是否删除？1：确定 2：取消\n');
-  rl.close();
-  if (answer === '1') return true;
-  if (answer === '2') {
-    output.write(`已取消删除离线账号：${account}\n`);
-  } else {
-    output.write(`输入无效，已取消删除离线账号：${account}\n`);
-  }
-  return false;
 };
 
 const printRow = (
@@ -141,11 +118,9 @@ const withProgress = async (
 module.exports = {
   INDEX_WIDTH,
   PLAN_WIDTH,
-  STATUS_WIDTH,
   USAGE_WIDTH,
   bold,
   colorize,
-  confirmRemoval,
   formatListIndex,
   formatPlanType,
   formatResetTime,
