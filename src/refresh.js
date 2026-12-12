@@ -1,20 +1,9 @@
-const { decodeBase64Url } = require('./auth');
+const { decodeJwtPayload } = require('./auth');
 
 const CLIENT_ID = 'app_EMoamEEZ73f0CkXaXp7hrann';
 const REFRESH_TOKEN_URL = 'https://auth.openai.com/oauth/token';
 const REFRESH_GRACE_SECONDS = 24 * 60 * 60;
 const REQUEST_TIMEOUT_MS = 8000;
-
-const decodeJwtPayload = (token) => {
-  if (typeof token !== 'string') return null;
-  const [, payload] = token.split('.');
-  if (!payload) return null;
-  try {
-    return JSON.parse(decodeBase64Url(payload));
-  } catch (_) {
-    return null;
-  }
-};
 
 const tokenExpiresSoon = (auth, nowSeconds = Math.floor(Date.now() / 1000)) => {
   const payload = decodeJwtPayload(auth && auth.tokens && auth.tokens.access_token);

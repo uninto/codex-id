@@ -2,10 +2,14 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { assertNotSymlink, readJsonFile } = require('./paths');
 
-const decodeBase64Url = (value) => {
-  const normalized = value.replace(/-/g, '+').replace(/_/g, '/');
-  const padded = normalized.padEnd(Math.ceil(normalized.length / 4) * 4, '=');
-  return Buffer.from(padded, 'base64').toString('utf8');
+// 解出 JWT 中间的载荷；不是合法 JWT 时返回 null。
+const decodeJwtPayload = (token) => {
+  if (typeof token !== 'string') return null;
+  try {
+    return JSON.parse(Buffer.from(token.split('.')[1] || '', 'base64url').toString('utf8'));
+  } catch (_) {
+    return null;
+  }
 };
 
 // 读取账号 auth.json 前先校验目录和文件不是符号链接。
@@ -17,22 +21,10 @@ const readAuth = (homeDir) => {
   return readJsonFile(authPath);
 };
 
-const readIdTokenPayloadFromAuth = (auth) => {
-  const token = auth && auth.tokens && auth.tokens.id_token;
-  if (!token) return null;
-  const [, payload] = token.split('.');
-  if (!payload) return null;
-  return JSON.parse(decodeBase64Url(payload));
-};
-
 const decodeAccountEmailFromAuth = (auth) => {
-  try {
-    if (auth && typeof auth.email === 'string') return auth.email;
-    const decoded = readIdTokenPayloadFromAuth(auth);
-    return decoded && typeof decoded.email === 'string' ? decoded.email : '';
-  } catch (_) {
-    return '';
-  }
+  if (auth && typeof auth.email === 'string') return auth.email;
+  const decoded = decodeJwtPayload(auth && auth.tokens && auth.tokens.id_token);
+  return decoded && typeof decoded.email === 'string' ? decoded.email : '';
 };
 
 const decodeShortAccountIdFromAuth = (auth) => {
@@ -58,7 +50,7 @@ const readApiKey = (auth) => {
 
 module.exports = {
   decodeAccountEmailFromAuth,
-  decodeBase64Url,
+  decodeJwtPayload,
   decodePersonalAccessTokenLabelFromAuth,
   decodeShortAccountIdFromAuth,
   readApiKey,

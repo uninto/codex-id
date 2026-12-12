@@ -21,12 +21,9 @@ const STORE_VERSION = 1;
 const SHORT_ACCOUNT_ID = /^[a-f0-9]{8}$/i;
 const SECRET_ID = /^(pat|key)-[A-Za-z0-9_-]{4,}$/;
 
-// 校验外部传入的账号标识，避免路径穿越和隐藏目录误用。
+// 校验命令行传入的账号标识格式，给出比“账号不存在”更明确的提示。
 const validateName = (name) => {
   if (!name) throw new Error('缺少账号参数');
-  if (name === '.' || name === '..' || name.startsWith('.') || name.includes('/')) {
-    throw new Error('账号名不能是 .、..、以 . 开头，且不能包含 /');
-  }
   const email = /^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+$/;
   if (!email.test(name) && !SHORT_ACCOUNT_ID.test(name) && !SECRET_ID.test(name)) {
     throw new Error('账号只能是邮箱、短 ID、pat-短标识或 key-短标识');

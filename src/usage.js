@@ -11,60 +11,18 @@ const ACCOUNT_USAGE_STATES = Object.freeze({
   UNKNOWN: 'unknown',
 });
 
-// 从账号 auth 中提取调用 Usage 接口所需的最小凭据。
-const extractAuthFields = (account) => {
-  const auth = account && account.auth;
-  if (auth && typeof auth.personal_access_token === 'string') {
-    return {
-      accessToken: auth.personal_access_token,
-      accountId: '',
-    };
-  }
-  const tokens = auth && auth.tokens;
-  if (!tokens || typeof tokens.access_token !== 'string' || typeof tokens.account_id !== 'string') {
-    return null;
-  }
-  return {
-    accessToken: tokens.access_token,
-    accountId: tokens.account_id,
-  };
+// 取出查询额度所需的凭据；缺凭据的账号返回 null，不查询。
+const usageEntry = ({ auth, key }) => {
+  if (typeof auth.personal_access_token === 'string') return { key, token: auth.personal_access_token, accountId: '' };
+  const tokens = auth.tokens;
+  if (!tokens || typeof tokens.access_token !== 'string' || typeof tokens.account_id !== 'string') return null;
+  return { key, token: tokens.access_token, accountId: tokens.account_id };
 };
 
-const normalizePercent = (value) => {
-  return typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 100
-    ? value
-    : null;
-};
-
-const isValidPercent = (value) => {
-  return typeof value === 'number' && value >= 0 && value <= 100;
-};
+const isPercent = (value) => typeof value === 'number' && value >= 0 && value <= 100;
 
 const hasUsageFields = (item) => {
-  return Boolean(item && (
-    item.plan
-    || isValidPercent(item.next_used)
-    || isValidPercent(item.total_used)
-  ));
-};
-
-const buildUsageHeaders = (token, accountId = '') => {
-  const headers = { Authorization: `Bearer ${token}` };
-  if (accountId) headers['ChatGPT-Account-Id'] = accountId;
-  return headers;
-};
-
-// 将账号条目转换成可并发查询 Usage 的请求条目。
-const buildUsageEntries = (accounts) => {
-  return accounts.flatMap((account) => {
-    const fields = extractAuthFields(account);
-    if (!fields) return [];
-    return [{
-      key: account.key,
-      token: fields.accessToken,
-      accountId: fields.accountId,
-    }];
-  });
+  return Boolean(item && (item.plan || isPercent(item.next_used) || isPercent(item.total_used)));
 };
 
 const findWindow = (windows, seconds) => {
@@ -80,10 +38,9 @@ const findTotalWindow = (windows) => {
 // 查询单个账号额度；失败时返回结构化 error，避免单账号影响整批结果。
 const fetchUsageOne = async (entry, fetchImpl = fetch) => {
   try {
-    const response = await fetchImpl(USAGE_ENDPOINT, {
-      headers: buildUsageHeaders(entry.token, entry.accountId),
-      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-    });
+    const headers = { Authorization: `Bearer ${entry.token}` };
+    if (entry.accountId) headers['ChatGPT-Account-Id'] = entry.accountId;
+    const response = await fetchImpl(USAGE_ENDPOINT, { headers, signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
     if (!response.ok) return { key: entry.key, error: response.status };
     const data = await response.json();
     const rateLimit = data.rate_limit || {};
@@ -94,33 +51,26 @@ const fetchUsageOne = async (entry, fetchImpl = fetch) => {
       key: entry.key,
       email: data.email || '',
       plan: data.plan_type || '',
-      next_used: normalizePercent(next.used_percent),
+      next_used: isPercent(next.used_percent) ? next.used_percent : null,
       next_reset: next.reset_at ?? null,
-      total_used: normalizePercent(total.used_percent),
+      total_used: isPercent(total.used_percent) ? total.used_percent : null,
       total_reset: total.reset_at ?? null,
     };
   } catch (error) {
-    return { key: entry.key, error: (error.cause && error.cause.code) || error.name };
+    // 抛出的未必是 Error，兜底成 'error'，否则令牌校验会被当成通过。
+    return { key: entry.key, error: error?.cause?.code || error?.name || 'error' };
   }
 };
 
+// 用额度接口验证访问令牌，顺带取回邮箱。
 const fetchPersonalAccessTokenProfile = async (token, fetchImpl = fetch) => {
-  const response = await fetchImpl(USAGE_ENDPOINT, {
-    headers: buildUsageHeaders(token),
-    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-  });
-  if (!response.ok) throw new Error(`访问令牌验证失败：${response.status}`);
-  const data = await response.json();
-  return {
-    email: data.email || '',
-    plan: data.plan_type || '',
-  };
+  const result = await fetchUsageOne({ key: '', token, accountId: '' }, fetchImpl);
+  if (result.error) throw new Error(`访问令牌验证失败：${result.error}`);
+  return result;
 };
 
-const loadUsage = async (accounts, fetchImpl = fetch) => {
-  const entries = buildUsageEntries(accounts);
-  if (entries.length === 0) return [];
-  return Promise.all(entries.map((entry) => fetchUsageOne(entry, fetchImpl)));
+const loadUsage = (accounts, fetchImpl = fetch) => {
+  return Promise.all(accounts.map(usageEntry).filter(Boolean).map((entry) => fetchUsageOne(entry, fetchImpl)));
 };
 
 const hasUsageData = (results) => {
@@ -132,7 +82,7 @@ const usageFor = (results, key) => {
 };
 
 const classifyPrimaryWindow = (usedPercent) => {
-  if (!isValidPercent(usedPercent)) return ACCOUNT_USAGE_STATES.COOLING;
+  if (!isPercent(usedPercent)) return ACCOUNT_USAGE_STATES.COOLING;
   if (usedPercent >= QUOTA_COOLING_PERCENT) return ACCOUNT_USAGE_STATES.COOLING;
   if (usedPercent >= QUOTA_COOLING_PERCENT - AUTO_SWITCH_MIN_REMAINING_PERCENT) {
     return ACCOUNT_USAGE_STATES.LIMITED;
@@ -142,15 +92,15 @@ const classifyPrimaryWindow = (usedPercent) => {
 
 // 统一账号额度状态，供自动切换和后续展示逻辑复用。
 const getAccountUsageState = (item) => {
-  if (!item || (!isValidPercent(item.next_used) && !isValidPercent(item.total_used))) {
+  if (!item || (!isPercent(item.next_used) && !isPercent(item.total_used))) {
     // 只有凭据缺失或被拒才算离线；网络、服务异常和缺额度数据不能当作账号不可用。
     const rejected = !item || item.error === 401 || item.error === 403;
     return rejected ? ACCOUNT_USAGE_STATES.OFFLINE : ACCOUNT_USAGE_STATES.UNKNOWN;
   }
   // 免费账号和只有总周期限额的账号没有 Next 窗口，只按 Total 判断。
-  if (item.plan === 'free' || !isValidPercent(item.next_used)) return classifyPrimaryWindow(item.total_used);
+  if (item.plan === 'free' || !isPercent(item.next_used)) return classifyPrimaryWindow(item.total_used);
   // 只有 Next 窗口的账号（如部分 team 访问令牌账号）只按 Next 判断。
-  if (isValidPercent(item.total_used) && item.total_used >= QUOTA_COOLING_PERCENT) {
+  if (isPercent(item.total_used) && item.total_used >= QUOTA_COOLING_PERCENT) {
     return ACCOUNT_USAGE_STATES.COOLING;
   }
   return classifyPrimaryWindow(item.next_used);

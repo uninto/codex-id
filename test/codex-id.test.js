@@ -1972,6 +1972,13 @@ test('add does not store an API Key login', { skip: process.platform === 'win32'
   assert.deepEqual(readAccounts({ HOME: home }), []);
 });
 
+test('a token is never accepted when the request throws a non-Error value', async () => {
+  for (const thrown of ['x', null]) {
+    const fetchImpl = async () => { throw thrown; };
+    await assert.rejects(() => usage.fetchPersonalAccessTokenProfile('at-token', fetchImpl), /访问令牌验证失败/);
+  }
+});
+
 test('a symlinked auth.json is refused once and left untouched', () => {
   const home = makeTempHome();
   writeAccounts([normalizeAccount(tokenAuth('a@example.com', '2026-01-01T00:00:00Z', 'a'))], { HOME: home });
