@@ -118,11 +118,14 @@ const writeFakeCodexWithLogin = (binDir, email, extraPayload = {}) => {
   });
   const binPath = path.join(binDir, process.platform === 'win32' ? 'codex.cmd' : 'codex');
   if (process.platform === 'win32') {
-    const escapedAuth = authJson.replace(/"/g, '\\"');
-    fs.writeFileSync(
-      binPath,
-      `@echo off\r\nif "%1"=="login" (\r\n  mkdir "%CODEX_HOME%" 2>nul\r\n  > "%CODEX_HOME%\\auth.json" echo ${escapedAuth}\r\n  exit /b 0\r\n)\r\nexit /b 1\r\n`,
-    );
+    // cmd 的 echo 转义不了 JSON 里的引号，交给 node 写文件。
+    const script = path.join(binDir, 'fake-codex.js');
+    fs.writeFileSync(script, `if (process.argv[2] !== 'login') process.exit(1);
+const fs = require('node:fs');
+fs.mkdirSync(process.env.CODEX_HOME, { recursive: true });
+fs.writeFileSync(require('node:path').join(process.env.CODEX_HOME, 'auth.json'), ${JSON.stringify(authJson)});
+`);
+    fs.writeFileSync(binPath, `@echo off\r\n"${process.execPath}" "%~dp0fake-codex.js" %*\r\n`);
   } else {
     fs.writeFileSync(
       binPath,
@@ -157,6 +160,8 @@ const runCli = (args, options = {}) => {
       NO_PROXY: '',
       no_proxy: '',
       ...options.env,
+      // Windows 上 cid 优先读 USERPROFILE，跟随用例指定的 HOME，免得读到真实用户目录。
+      ...(options.env && options.env.HOME ? { USERPROFILE: options.env.HOME } : {}),
     },
     input: options.input,
   });
@@ -1331,10 +1336,15 @@ test('cli requests go through HTTPS_PROXY', { skip: proxySkip }, async () => {
 });
 
 test('invalid proxy value warns without blocking local commands', { skip: proxySkip }, () => {
-  const result = runCli(['help'], { env: { HTTPS_PROXY: '127.0.0.1:1', https_proxy: '127.0.0.1:1' } });
+  const env = { HOME: makeTempHome(), HTTPS_PROXY: '127.0.0.1:1', https_proxy: '127.0.0.1:1' };
+  const result = runCli(['list'], { env });
 
   assert.equal(result.status, 0);
   assert.match(result.stderr, /代理地址无效/);
+  // 不联网的命令不读取代理。
+  assert.equal(runCli(['help'], { env }).stderr, '');
+  // 误把令牌当命令时不回显。
+  assert.doesNotMatch(runCli(['at-secret-token'], { env }).stderr, /at-secret/);
 });
 
 const { resolveProxy } = require('../src/proxy');
@@ -1401,8 +1411,8 @@ test('vscode codex lookup skips non-Windows binaries on Windows', () => {
     fs.writeFileSync(file, '', { mode: 0o755 });
   }
 
-  assert.equal(findVscodeCodex({ HOME: home, USERPROFILE: home }, 'win32'), windows);
-  assert.equal(findVscodeCodex({ HOME: home, USERPROFILE: home }, 'linux'), linux);
+  assert.equal(findVscodeCodex({ HOME: home, USERPROFILE: home }, 'win32', 'x64'), windows);
+  assert.equal(findVscodeCodex({ HOME: home, USERPROFILE: home }, 'linux', 'x64'), linux);
 });
 
 const tokenAuth = (email, lastRefresh, refreshToken) => ({
@@ -1459,7 +1469,7 @@ test('remove refuses to delete the current account', () => {
 
 test('list skips an unrecognised login without storing it', () => {
   const home = makeTempHome();
-  writeActive(home, { auth_mode: 'chatgpt' });
+  writeActive(home, { auth_mode: 'chatgpt', tokens: { access_token: 'opaque' } });
 
   const result = runCli(['list'], { env: { HOME: home } });
 
@@ -1504,8 +1514,8 @@ test('vscode codex lookup ignores binaries built for another system', () => {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, '', { mode: 0o755 });
 
-  assert.equal(findVscodeCodex({ HOME: home }, 'darwin'), '');
-  assert.equal(findVscodeCodex({ HOME: home }, 'linux'), file);
+  assert.equal(findVscodeCodex({ HOME: home }, 'darwin', 'x64'), '');
+  assert.equal(findVscodeCodex({ HOME: home }, 'linux', 'x64'), file);
 });
 
 const patAuth = (token, email) => ({ personal_access_token: token, ...(email ? { email } : {}) });
@@ -1717,7 +1727,7 @@ test('add rejects anything but an at- token without sending it', async () => {
 });
 
 test('use never overwrites a login it could not store', async () => {
-  for (const content of ['{"auth_mode":"other"}', '{broken']) {
+  for (const content of ['{"auth_mode":"apikey","OPENAI_API_KEY":"proj-unknown-format"}', '{broken']) {
     const home = makeTempHome();
     const env = { HOME: home, CX_PROGRESS: '0' };
     writeAccounts([normalizeAccount(tokenAuth('a@example.com', '2026-01-01T00:00:00Z', 'a'))], env);
@@ -1742,4 +1752,247 @@ test('a SOCKS proxy variable is reported instead of silently ignored', () => {
 
   assert.match(result.warning, /SOCKS/);
   assert.equal(result.proxyEnv, undefined);
+});
+
+test('Node without built-in proxy support warns and keeps going', () => {
+  const { setupProxy } = require('../src/proxy');
+  const original = http.setGlobalProxyFromEnv;
+  const chunks = [];
+  delete http.setGlobalProxyFromEnv;
+  try {
+    setupProxy({ HTTPS_PROXY: 'http://127.0.0.1:9' }, collect(chunks));
+  } finally {
+    if (original) http.setGlobalProxyFromEnv = original;
+  }
+  assert.match(chunks.join(''), /需要 Node 24\.14\+ 或 25\.4\+/);
+});
+
+test('system proxy without a port still works and keeps NO_PROXY', () => {
+  const scutil = '<dictionary> {\n  HTTPSEnable : 1\n  HTTPSProxy : 127.0.0.1\n}\n';
+
+  assert.equal(proxyOf('darwin', scutil).proxyEnv.HTTPS_PROXY, 'http://127.0.0.1');
+  assert.equal(resolveProxy({ NO_PROXY: 'auth.openai.com' }, 'darwin', () => scutil).proxyEnv.NO_PROXY, 'auth.openai.com');
+});
+
+const makeVscodeCodex = (home, extension, dir) => {
+  const file = path.join(home, '.vscode', 'extensions', extension, 'bin', dir, 'codex');
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, '', { mode: 0o755 });
+  return file;
+};
+
+test('vscode codex lookup prefers the matching CPU and falls back to any', () => {
+  const { findVscodeCodex } = require('../src/codex');
+  const home = makeTempHome();
+  const arm = makeVscodeCodex(home, 'openai.chatgpt-1.0.0', 'linux-aarch64');
+  const intel = makeVscodeCodex(home, 'openai.chatgpt-1.0.0', 'linux-x86_64');
+
+  assert.equal(findVscodeCodex({ HOME: home }, 'linux', 'x64'), intel);
+  assert.equal(findVscodeCodex({ HOME: home }, 'linux', 'arm64'), arm);
+  fs.rmSync(path.dirname(intel), { recursive: true });
+  // Rosetta 下 Node 是 x64，仍应找到 arm64 插件。
+  assert.equal(findVscodeCodex({ HOME: home }, 'linux', 'x64'), arm);
+});
+
+test('vscode codex lookup picks the newest extension version', () => {
+  const { findVscodeCodex } = require('../src/codex');
+  const home = makeTempHome();
+  makeVscodeCodex(home, 'openai.chatgpt-26.999.1', 'linux-x86_64');
+  const newest = makeVscodeCodex(home, 'openai.chatgpt-26.1209.3', 'linux-x86_64');
+
+  assert.equal(findVscodeCodex({ HOME: home }, 'linux', 'x64'), newest);
+});
+
+test('remove and current account tolerate an unreadable auth.json', () => {
+  const { readCurrentLogin } = require('../src/accounts');
+  const home = makeTempHome();
+  const env = { HOME: home };
+  writeAccounts(['a@example.com', 'b@example.com'].map((email) => normalizeAccount(tokenAuth(email, '2026-01-01T00:00:00Z', email))), env);
+  fs.writeFileSync(path.join(home, '.codex', 'auth.json'), '{broken');
+
+  const current = readCurrentLogin(env);
+  assert.equal(current.login, undefined);
+  assert.match(current.error.message, /不是有效的 JSON/);
+  commands.removeAccount('2', env, collect([]));
+  assert.deepEqual(readAccounts(env).map((account) => account.id), ['a@example.com']);
+
+  // 符号链接仍要拒绝，不能当作“无当前账号”绕过删除保护。
+  const authFile = path.join(home, '.codex', 'auth.json');
+  const target = path.join(makeTempHome(), 'auth.json');
+  fs.writeFileSync(target, JSON.stringify(tokenAuth('a@example.com', '2026-01-01T00:00:00Z', 'a@example.com')));
+  fs.rmSync(authFile);
+  fs.symlinkSync(target, authFile);
+  assert.throws(() => commands.removeAccount('1', env, collect([])), /符号链接/);
+  assert.equal(readAccounts(env).length, 1);
+});
+
+test('use switches away from an auth.json that holds no credentials', () => {
+  const home = makeTempHome();
+  const env = { HOME: home };
+  writeAccounts([normalizeAccount(tokenAuth('a@example.com', '2026-01-01T00:00:00Z', 'a'))], env);
+  writeActive(home, { auth_mode: 'chatgpt', OPENAI_API_KEY: null, tokens: null });
+  commands.useAccount('1', env, collect([]));
+
+  writeActive(home, { auth_mode: 'chatgpt', tokens: { access_token: null, refresh_token: '' } });
+  commands.useAccount('1', env, collect([]));
+  assert.match(fs.readFileSync(path.join(home, '.codex', 'auth.json'), 'utf8'), /a@example\.com|"a"/);
+});
+
+test('list still marks the current account when renewal changes its email', async () => {
+  const home = makeTempHome();
+  const env = { HOME: home, CX_PROGRESS: '0', NO_COLOR: '1' };
+  const expiring = { tokens: { id_token: makeJwt('a@example.com'), access_token: makeAccessToken(60), account_id: 'workspace', refresh_token: 'r' } };
+  writeAccounts([normalizeAccount(expiring)], env);
+  writeActive(home, expiring);
+  // 续期响应只有三个令牌（同 Codex），account_id 不随续期改变，但新 id_token 里的邮箱可能变。
+  const refreshFetch = async () => ({ ok: true, json: async () => ({ access_token: makeAccessToken(864000), id_token: makeJwt('renamed@example.com'), account_id: 'ignored' }) });
+  const chunks = [];
+
+  await commands.listAccounts(env, collect(chunks), { refreshFetch, usageFetch: async () => ({ ok: false, status: 500 }), errOutput: collect([]) });
+  assert.match(chunks.join(''), /1\*\s+renamed@example\.com/);
+  assert.equal(readAccounts({ HOME: home })[0].auth.tokens.account_id, 'workspace');
+});
+
+test('list numbering matches the store after renewal changes the sort order', async () => {
+  const home = makeTempHome();
+  const env = { HOME: home, CX_PROGRESS: '0', NO_COLOR: '1' };
+  const auth = (email, ttl) => ({ tokens: { id_token: makeJwt(email), access_token: makeAccessToken(ttl), account_id: `id-${email}`, refresh_token: 'r' } });
+  writeAccounts([normalizeAccount(auth('a@x.com', 60)), normalizeAccount(auth('b@x.com', 864000))], env);
+  const refreshFetch = async () => ({ ok: true, json: async () => ({ access_token: makeAccessToken(864000), id_token: makeJwt('c@x.com') }) });
+  const chunks = [];
+
+  await commands.listAccounts(env, collect(chunks), { refreshFetch, usageFetch: async () => ({ ok: false, status: 500 }), errOutput: collect([]) });
+  const shown = [...chunks.join('').matchAll(/^\d+\s+(\S+@\S+)/gm)].map((match) => match[1]);
+  assert.deepEqual(shown, readAccounts(env).map((account) => account.id));
+});
+
+test('add keeps the fresh login when the store cannot be written', () => {
+  const home = makeTempHome();
+  const codexBin = writeFakeCodexWithLogin(makeTempHome(), 'new@example.com');
+  fs.mkdirSync(path.join(home, '.codex'));
+  fs.writeFileSync(path.join(home, '.codex', 'codex-id.json'), 'X');
+
+  const result = runCli(['add'], { env: { HOME: home, CODEX_BIN: codexBin } });
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /新登录保留在：.*login-kept\./);
+  const kept = fs.readdirSync(path.join(home, '.codex')).filter((name) => name.startsWith('login-kept.'));
+  assert.equal(kept.length, 1);
+  assert.match(fs.readFileSync(path.join(home, '.codex', kept[0], 'auth.json'), 'utf8'), /id_token/);
+});
+
+test('add reports the real outcome when cleanup itself fails', async () => {
+  const home = makeTempHome();
+  const env = { HOME: home, CODEX_BIN: writeFakeCodexWithLogin(makeTempHome(), 'new@example.com') };
+  fs.mkdirSync(path.join(home, '.codex'));
+  fs.writeFileSync(path.join(home, '.codex', 'codex-id.json'), 'X');
+  const { renameSync, rmSync } = fs;
+  const fail = () => { throw new Error('EPERM'); };
+  try {
+    fs.renameSync = fail;
+    await assert.rejects(() => commands.addAccount(env, collect([])), /不是有效的 JSON[\s\S]*新登录保留在：.*\.login\..*cid remove 会清理/);
+    fs.renameSync = renameSync;
+    fs.rmSync(path.join(home, '.codex', 'codex-id.json'));
+    fs.rmSync = fail;
+    const chunks = [];
+    const warnings = [];
+    await commands.addAccount(env, collect(chunks), collect(warnings));
+    assert.match(chunks.join(''), /已添加账号：new@example\.com/);
+    assert.match(warnings.join(''), /临时目录未能删除/);
+  } finally {
+    Object.assign(fs, { renameSync, rmSync });
+  }
+  assert.deepEqual(readAccounts({ HOME: home }).map((account) => account.id), ['new@example.com']);
+});
+
+test('add works when the codex path contains spaces or percent signs', () => {
+  const home = makeTempHome();
+  // 空格会被 cmd 拆开，%CD% 会被 cmd 当变量展开，两种都要原样保留。
+  const binDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codex id %CD% bin '));
+  const codexBin = writeFakeCodexWithLogin(binDir, 'spaced@example.com');
+
+  const result = runCli(['add'], { env: { HOME: home, CODEX_BIN: codexBin } });
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(readAccounts({ HOME: home }).map((account) => account.id), ['spaced@example.com']);
+});
+
+test('a kept login survives the next cid remove', () => {
+  const home = makeTempHome();
+  const codexBin = writeFakeCodexWithLogin(makeTempHome(), 'new@example.com');
+  fs.mkdirSync(path.join(home, '.codex'));
+  const store = path.join(home, '.codex', 'codex-id.json');
+  fs.writeFileSync(store, 'X');
+  runCli(['add'], { env: { HOME: home, CODEX_BIN: codexBin } });
+  fs.rmSync(store);
+  writeAccounts([normalizeAccount(tokenAuth('a@example.com', '2026-01-01T00:00:00Z', 'a'))], { HOME: home });
+
+  assert.equal(runCli(['remove', '1'], { env: { HOME: home } }).status, 0);
+  const kept = fs.readdirSync(path.join(home, '.codex')).filter((name) => name.includes('login'));
+  assert.equal(kept.length, 1);
+  assert.ok(fs.existsSync(path.join(home, '.codex', kept[0], 'auth.json')));
+});
+
+test('writing the store keeps only the newest entry per account', () => {
+  const home = makeTempHome();
+  const env = { HOME: home };
+  const old = normalizeAccount(tokenAuth('a@example.com', '2026-01-01T00:00:00Z', 'old'));
+  const fresh = normalizeAccount(tokenAuth('a@example.com', '2026-02-01T00:00:00Z', 'fresh'));
+
+  writeAccounts([fresh, old], env);
+  assert.deepEqual(storedRefreshTokens(home), ['fresh']);
+});
+
+test('use and list read each file as few times as possible', async () => {
+  const home = makeTempHome();
+  const env = { HOME: home, CX_PROGRESS: '0' };
+  writeAccounts(['a@example.com', 'b@example.com'].map((email) => normalizeAccount(tokenAuth(email, '2026-01-01T00:00:00Z', email))), env);
+  writeActive(home, tokenAuth('a@example.com', '2026-01-01T00:00:00Z', 'a@example.com'));
+  const original = fs.readFileSync;
+  let reads = 0;
+  fs.readFileSync = (...args) => { reads += 1; return original(...args); };
+  try {
+    commands.useAccount('2', env, collect([]));
+    const useReads = reads;
+    reads = 0;
+    await commands.listAccounts(env, collect([]), { usageFetch: async () => ({ ok: false, status: 500 }), errOutput: collect([]) });
+    // 当前登录态和账号库各读一次。
+    assert.deepEqual([useReads, reads], [2, 2]);
+  } finally {
+    fs.readFileSync = original;
+  }
+});
+
+test('add does not store an API Key login', { skip: process.platform === 'win32' }, () => {
+  const home = makeTempHome();
+  const codexBin = path.join(makeTempHome(), 'codex');
+  fs.writeFileSync(codexBin, '#!/bin/sh\nmkdir -p "$CODEX_HOME"\necho \'{"OPENAI_API_KEY":"sk-test1234567890"}\' > "$CODEX_HOME/auth.json"\n', { mode: 0o755 });
+
+  const result = runCli(['add'], { env: { HOME: home, CODEX_BIN: codexBin } });
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /cid add 不接受 API Key/);
+  assert.deepEqual(readAccounts({ HOME: home }), []);
+});
+
+test('a symlinked auth.json is refused once and left untouched', () => {
+  const home = makeTempHome();
+  writeAccounts([normalizeAccount(tokenAuth('a@example.com', '2026-01-01T00:00:00Z', 'a'))], { HOME: home });
+  const target = path.join(makeTempHome(), 'auth.json');
+  fs.writeFileSync(target, JSON.stringify(tokenAuth('b@example.com', '2026-01-01T00:00:00Z', 'b')));
+  fs.symlinkSync(target, path.join(home, '.codex', 'auth.json'));
+
+  for (const args of [['list'], ['use'], ['use', '1']]) {
+    const result = runCli(args, { env: { HOME: home } });
+    assert.equal(result.status, 1, args.join(' '));
+    assert.equal(result.stderr.match(/符号链接/g).length, 1, result.stderr);
+  }
+  assert.ok(fs.lstatSync(path.join(home, '.codex', 'auth.json')).isSymbolicLink());
+  assert.equal(readAccounts({ HOME: home }).length, 1);
+});
+
+test('use by number syncs the current login first when the store is empty', () => {
+  const home = makeTempHome();
+  const env = { HOME: home };
+  writeActive(home, tokenAuth('a@example.com', '2026-01-01T00:00:00Z', 'a'));
+
+  commands.useAccount('1', env, collect([]));
+  assert.deepEqual(readAccounts(env).map((account) => account.id), ['a@example.com']);
 });

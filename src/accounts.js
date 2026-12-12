@@ -1,6 +1,8 @@
 const fs = require('node:fs');
+const path = require('node:path');
 const {
   assertNotSymlink,
+  ensureDir,
   getAccountsFile,
   getCodexHome,
   readJsonFile,
@@ -30,6 +32,8 @@ const validateName = (name) => {
     throw new Error('账号只能是邮箱、短 ID、pat-短标识或 key-短标识');
   }
 };
+
+const refreshedAt = (auth) => Date.parse(auth.last_refresh) || 0;
 
 const displayAccount = (account) => {
   return account.email || account.shortId || account.tokenId || account.id;
@@ -75,11 +79,16 @@ const readAccounts = (env = process.env) => {
 const writeAccounts = (accounts, env = process.env) => {
   const filePath = getAccountsFile(env);
   const codexHome = getCodexHome(env);
-  if (!fs.existsSync(codexHome)) fs.mkdirSync(codexHome, { recursive: true, mode: 0o700 });
-  assertNotSymlink(codexHome, '拒绝写入符号链接目录');
+  ensureDir(codexHome);
   assertNotSymlink(filePath, '拒绝覆盖符号链接账号库');
+  // 同一账号只留最新一份（续期可能让两条撞成同一个 key）。
+  const newest = new Map();
+  for (const account of accounts) {
+    const kept = newest.get(account.key);
+    if (!kept || refreshedAt(account.auth) > refreshedAt(kept.auth)) newest.set(account.key, account);
+  }
   // 同名时再按 key 排序，避免覆盖写入后编号漂移。
-  const sorted = [...accounts].sort((a, b) => {
+  const sorted = [...newest.values()].sort((a, b) => {
     return displayAccount(a).localeCompare(displayAccount(b), 'en') || a.key.localeCompare(b.key, 'en');
   });
   const payload = {
@@ -87,23 +96,19 @@ const writeAccounts = (accounts, env = process.env) => {
     accounts: sorted.map(({ auth }) => auth),
   };
   writeFileAtomically(filePath, `${JSON.stringify(payload, null, 2)}\n`);
+  // 返回落盘顺序，调用方据此显示编号，与 use / remove 一致。
+  return sorted;
 };
 
-const upsertAccount = (auth, env = process.env) => {
+const upsertAccount = (auth, env = process.env, current = readAccounts(env)) => {
   const next = normalizeAccount(auth);
-  const current = readAccounts(env);
-  const accounts = current.filter((account) => account.key !== next.key);
-  writeAccounts([...accounts, next], env);
-  return { account: next, overwritten: accounts.length < current.length };
+  const others = current.filter((account) => account.key !== next.key);
+  const accounts = writeAccounts([...others, next], env);
+  return { account: next, accounts, overwritten: others.length < current.length };
 };
 
-const removeAccountEntry = (account, env = process.env) => {
-  writeAccounts(readAccounts(env).filter((item) => item.key !== account.key), env);
-};
-
-const resolveAccount = (selector, env = process.env) => {
+const resolveAccount = (selector, accounts) => {
   if (!selector) throw new Error('缺少账号参数');
-  const accounts = readAccounts(env);
   if (/^[0-9]+$/.test(selector)) {
     const index = Number(selector);
     if (index < 1 || index > accounts.length) throw new Error(`账号序号不存在：${selector}`);
@@ -122,27 +127,28 @@ const findLogin = (accounts, login) => {
   return accounts.find((account) => account.key === login.key) || null;
 };
 
-// 当前生效账号；没有登录态或无法识别时返回 null。
-const currentAccount = (env = process.env) => {
-  const auth = readAuth(getCodexHome(env));
-  if (!auth) return null;
-  let login;
+// 读取 Codex 当前登录态。符号链接照常抛错；内容损坏或无法识别时放进 error，由调用方决定如何处理。
+const readCurrentLogin = (env = process.env) => {
+  const codexHome = getCodexHome(env);
+  assertNotSymlink(codexHome, '拒绝读取符号链接目录，请改成普通目录后重试');
+  assertNotSymlink(path.join(codexHome, 'auth.json'), '拒绝读取符号链接文件，请改成普通文件后重试');
+  let auth = null;
   try {
-    login = normalizeAccount(auth);
-  } catch (_) {
-    return null;
+    auth = readAuth(codexHome);
+    return { auth, login: auth ? normalizeAccount(auth) : null };
+  } catch (error) {
+    return { auth, error };
   }
-  return findLogin(readAccounts(env), login);
 };
 
 module.exports = {
   accountLabel,
-  currentAccount,
   displayAccount,
   findLogin,
   normalizeAccount,
   readAccounts,
-  removeAccountEntry,
+  readCurrentLogin,
+  refreshedAt,
   resolveAccount,
   upsertAccount,
   validateName,

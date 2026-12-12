@@ -56,17 +56,8 @@ const readApiKey = (auth) => {
   return typeof key === 'string' && key.startsWith('sk-') ? key : '';
 };
 
-// 优先展示邮箱；缺少邮箱时退回 account_id 或 personal_access_token 短标识。
-const decodeAccountLabel = (homeDir) => {
-  const auth = readAuth(homeDir);
-  return decodeAccountEmailFromAuth(auth)
-    || decodeShortAccountIdFromAuth(auth)
-    || decodePersonalAccessTokenLabelFromAuth(auth);
-};
-
 module.exports = {
   decodeAccountEmailFromAuth,
-  decodeAccountLabel,
   decodeBase64Url,
   decodePersonalAccessTokenLabelFromAuth,
   decodeShortAccountIdFromAuth,

@@ -36,7 +36,9 @@ async function main(argv = process.argv.slice(2), io = {}) {
   const ALIAS = { l: 'list', a: 'add', u: 'use', r: 'remove', '-h': 'help', '--help': 'help' };
   const [raw = 'help', ...args] = argv;
   const command = ALIAS[raw] || raw;
-  setupProxy(env, errOutput);
+  // 只有会联网的命令才读代理：list、带令牌的 add、自动选择的 use。
+  const online = command === 'list' || (command === 'add' && args.length > 0) || (command === 'use' && args.length === 0);
+  if (online) setupProxy(env, errOutput);
 
   switch (command) {
     case 'list':
@@ -44,15 +46,15 @@ async function main(argv = process.argv.slice(2), io = {}) {
       await commands.listAccounts(env, output);
       break;
     case 'add':
-      if (args.length === 0) await commands.addAccount(env, output);
+      if (args.length === 0) await commands.addAccount(env, output, errOutput);
       else if (args.length === 1) await commands.addPersonalAccessToken(args[0], env, output);
       else if (args.length === 2 && /^Bearer$/i.test(args[0])) {
         await commands.addPersonalAccessToken(args.join(' '), env, output);
       } else throw new Error('用法：cid add [personal_access_token]');
       break;
     case 'use':
-      if (args.length === 0) await commands.useDefaultAccount(env, output);
-      else if (args.length === 1) commands.useAccount(args[0], env, output);
+      if (args.length === 0) await commands.useDefaultAccount(env, output, errOutput);
+      else if (args.length === 1) commands.useAccount(args[0], env, output, errOutput);
       else throw new Error('用法：cid use [account]');
       break;
     case 'remove':
@@ -63,8 +65,9 @@ async function main(argv = process.argv.slice(2), io = {}) {
       usage(output);
       break;
     default:
-      process.stderr.write(`未知命令：${raw}\n`);
-      usage(process.stderr);
+      // 不回显输入：可能是误敲成命令的令牌。
+      errOutput.write('未知命令\n');
+      usage(errOutput);
       process.exitCode = 1;
   }
 }

@@ -5,7 +5,9 @@ const path = require('node:path');
 // cid 只访问 HTTPS 地址，系统代理只需取 HTTPS 一项。
 const parseScutil = (text) => {
   const read = (key) => (text.match(new RegExp(`^  ${key} : (.*)$`, 'm')) || [])[1];
-  const server = read('HTTPSEnable') === '1' && read('HTTPSProxy') ? `${read('HTTPSProxy')}:${read('HTTPSPort')}` : '';
+  const server = read('HTTPSEnable') === '1' && read('HTTPSProxy')
+    ? [read('HTTPSProxy'), read('HTTPSPort')].filter(Boolean).join(':')
+    : '';
   return { server, unsupported: read('SOCKSEnable') === '1' || read('ProxyAutoConfigEnable') === '1' };
 };
 
@@ -38,7 +40,8 @@ const resolveProxy = (env = process.env, platform = process.platform, run = exec
     return { warning: '读取系统代理失败' };
   }
   const { server, unsupported } = system;
-  if (server) return { proxyEnv: { HTTPS_PROXY: server.includes('://') ? server : `http://${server}` } };
+  // 保留环境里的 NO_PROXY。
+  if (server) return { proxyEnv: { ...env, HTTPS_PROXY: server.includes('://') ? server : `http://${server}` } };
   return unsupported ? { warning: '系统代理是 PAC 或 SOCKS，暂不支持' } : {};
 };
 

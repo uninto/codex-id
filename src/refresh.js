@@ -50,7 +50,7 @@ const refreshAuth = async (auth, fetchImpl = fetch) => {
     refresh_token: typeof data.refresh_token === 'string' ? data.refresh_token : tokens.refresh_token,
   };
   if (typeof data.id_token === 'string') nextTokens.id_token = data.id_token;
-  if (typeof data.account_id === 'string') nextTokens.account_id = data.account_id;
+  // 与 Codex 一致：续期响应不含 account_id，沿用原值。
 
   return { ...auth, last_refresh: new Date().toISOString(), tokens: nextTokens };
 };
