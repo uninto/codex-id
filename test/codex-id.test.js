@@ -168,13 +168,17 @@ const runCli = (args, options = {}) => {
   return result;
 };
 
-test('help uses the cid command name', () => {
-  const result = runCli(['help']);
-
+test('cid without a command shows help, and help is no longer a command', () => {
+  const result = runCli([]);
   assert.equal(result.status, 0);
   assert.match(result.stdout, /cid - Codex 账号切换助手/);
   assert.match(result.stdout, /cid list\|l/);
-  assert.doesNotMatch(result.stdout, /\bcx\b/);
+  assert.doesNotMatch(result.stdout, /\bcx\b|cid help/);
+  for (const flag of ['help', '-h', '--help']) {
+    const removed = runCli([flag]);
+    assert.equal(removed.status, 1);
+    assert.match(removed.stderr, /未知命令/);
+  }
 });
 
 test('list shows sorted accounts and marks the current account', () => {
@@ -918,7 +922,7 @@ test('use without selector switches to an available account when current state i
 
   const activeAuth = JSON.parse(fs.readFileSync(path.join(home, '.codex', 'auth.json'), 'utf8'));
   assert.equal(activeAuth.tokens.id_token, makeJwt('better@example.com'));
-  assert.match(chunks.join(''), /已切换 Codex 账号：better@example\.com/);
+  assert.match(chunks.join(''), /已切换到better@example\.com/);
 });
 
 test('use without selector skips paid accounts whose total quota is cooling', async () => {
@@ -955,11 +959,11 @@ test('use without selector skips paid accounts whose total quota is cooling', as
 
   const activeAuth = JSON.parse(fs.readFileSync(path.join(home, '.codex', 'auth.json'), 'utf8'));
   assert.equal(activeAuth.tokens.id_token, makeJwt('z-better@example.com'));
-  assert.doesNotMatch(chunks.join(''), /已切换 Codex 账号：a-cooldown@example\.com/);
-  assert.match(chunks.join(''), /已切换 Codex 账号：z-better@example\.com/);
+  assert.doesNotMatch(chunks.join(''), /已切换到a-cooldown@example\.com/);
+  assert.match(chunks.join(''), /已切换到z-better@example\.com/);
 });
 
-test('use without selector switches to first available account without comparing quota', async () => {
+test('use without selector switches to the available account with the most remaining quota', async () => {
   const home = makeTempHome();
   const accountsRoot = path.join(home, '.codex-test-accounts');
   writeAuth(path.join(accountsRoot, 'current@example.com'), 'current@example.com');
@@ -992,9 +996,35 @@ test('use without selector switches to first available account without comparing
   }
 
   const activeAuth = JSON.parse(fs.readFileSync(path.join(home, '.codex', 'auth.json'), 'utf8'));
-  assert.equal(activeAuth.tokens.id_token, makeJwt('a-higher@example.com'));
-  assert.match(chunks.join(''), /已切换 Codex 账号：a-higher@example\.com/);
-  assert.doesNotMatch(chunks.join(''), /已切换 Codex 账号：z-available@example\.com/);
+  // z 的 Next 只用了 2%，比排在前面、用了 50% 的 a 剩得多。
+  assert.equal(activeAuth.tokens.id_token, makeJwt('z-available@example.com'));
+  assert.match(chunks.join(''), /已切换到z-available@example\.com/);
+});
+
+test('auto switch compares Total for free accounts, breaks Next ties by Total, then list order', async () => {
+  const home = makeTempHome();
+  const accountsRoot = path.join(home, '.codex-test-accounts');
+  for (const email of ['current@example.com', 'a-free@example.com', 'b-pro@example.com', 'c-tie@example.com', 'd-tie@example.com']) {
+    writeAuth(path.join(accountsRoot, email), email);
+  }
+  writeAuth(path.join(home, '.codex'), 'current@example.com');
+  const originalLoadUsage = usage.loadUsage;
+  usage.loadUsage = stubUsage([
+    { key: 'current@example.com', plan: 'pro', next_used: 100, next_reset: null, total_used: 40, total_reset: null },
+    // 免费账号按 Total 算（用了 20%），不能因 next_used 为 0 被选中。
+    { key: 'a-free@example.com', plan: 'free', next_used: 0, next_reset: null, total_used: 20, total_reset: null },
+    { key: 'b-pro@example.com', plan: 'pro', next_used: 10, next_reset: null, total_used: 99, total_reset: null },
+    { key: 'c-tie@example.com', plan: 'pro', next_used: 10, next_reset: null, total_used: 0, total_reset: null },
+    { key: 'd-tie@example.com', plan: 'pro', next_used: 10, next_reset: null, total_used: 0, total_reset: null },
+  ]);
+  const chunks = [];
+  try {
+    await commands.useDefaultAccount({ HOME: home, CX_PROGRESS: '0' }, collect(chunks));
+  } finally {
+    usage.loadUsage = originalLoadUsage;
+  }
+  // b、c、d 的 Next 都用了 10%：b 的 Total 快耗尽，再比 Total；c、d 完全相同时取列表靠前的 c。
+  assert.match(chunks.join(''), /已切换到c-tie@example\.com，重启 Codex 生效\n/);
 });
 
 test('use copies selected account auth into the active Codex slot', () => {
@@ -1009,7 +1039,7 @@ test('use copies selected account auth into the active Codex slot', () => {
   });
 
   assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stdout, /已切换 Codex 账号：b@example\.com/);
+  assert.match(result.stdout, /已切换到b@example\.com/);
 
   const activeAuth = JSON.parse(fs.readFileSync(path.join(home, '.codex', 'auth.json'), 'utf8'));
   assert.equal(activeAuth.tokens.id_token, makeJwt('b@example.com'));
@@ -1108,7 +1138,7 @@ test('use copies personal access token auth into the active Codex slot', () => {
   });
 
   assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stdout, /已切换 Codex 账号：token@example\.com/);
+  assert.match(result.stdout, /已切换到token@example\.com/);
 
   const activeAuth = JSON.parse(fs.readFileSync(path.join(home, '.codex', 'auth.json'), 'utf8'));
   assert.deepEqual(activeAuth, {
@@ -1133,7 +1163,7 @@ test('use still accepts personal access token fallback selector when email exist
   });
 
   assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stdout, /已切换 Codex 账号：token@example\.com/);
+  assert.match(result.stdout, /已切换到token@example\.com/);
 });
 
 test('list shows short account_id when email is missing', () => {
@@ -1171,7 +1201,7 @@ test('use accepts short account_id selector when email is missing', () => {
   });
 
   assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stdout, /已切换 Codex 账号：6b17e1c8/);
+  assert.match(result.stdout, /已切换到6b17e1c8/);
 });
 
 test('add overwrites an existing account with the new login result', () => {
@@ -1342,7 +1372,7 @@ test('invalid proxy value warns without blocking local commands', { skip: proxyS
   assert.equal(result.status, 0);
   assert.match(result.stderr, /代理地址无效/);
   // 不联网的命令不读取代理。
-  assert.equal(runCli(['help'], { env }).stderr, '');
+  assert.equal(runCli([], { env }).stderr, '');
   // 误把令牌当命令时不回显。
   assert.doesNotMatch(runCli(['at-secret-token'], { env }).stderr, /at-secret/);
 });
@@ -1772,6 +1802,8 @@ test('system proxy without a port still works and keeps NO_PROXY', () => {
 
   assert.equal(proxyOf('darwin', scutil).proxyEnv.HTTPS_PROXY, 'http://127.0.0.1');
   assert.equal(resolveProxy({ NO_PROXY: 'auth.openai.com' }, 'darwin', () => scutil).proxyEnv.NO_PROXY, 'auth.openai.com');
+  // 无关的无效 http_proxy 不能连累系统 HTTPS 代理。
+  assert.deepEqual(resolveProxy({ http_proxy: 'garbage' }, 'darwin', () => scutil).proxyEnv, { HTTPS_PROXY: 'http://127.0.0.1' });
 });
 
 const makeVscodeCodex = (home, extension, dir) => {
@@ -1866,7 +1898,7 @@ test('list numbering matches the store after renewal changes the sort order', as
   assert.deepEqual(shown, readAccounts(env).map((account) => account.id));
 });
 
-test('add keeps the fresh login when the store cannot be written', () => {
+test('add reports a login it could not store and leaves nothing behind', () => {
   const home = makeTempHome();
   const codexBin = writeFakeCodexWithLogin(makeTempHome(), 'new@example.com');
   fs.mkdirSync(path.join(home, '.codex'));
@@ -1874,10 +1906,8 @@ test('add keeps the fresh login when the store cannot be written', () => {
 
   const result = runCli(['add'], { env: { HOME: home, CODEX_BIN: codexBin } });
   assert.equal(result.status, 1);
-  assert.match(result.stderr, /新登录保留在：.*login-kept\./);
-  const kept = fs.readdirSync(path.join(home, '.codex')).filter((name) => name.startsWith('login-kept.'));
-  assert.equal(kept.length, 1);
-  assert.match(fs.readFileSync(path.join(home, '.codex', kept[0], 'auth.json'), 'utf8'), /id_token/);
+  assert.match(result.stderr, /^错误：.*不是有效的 JSON/);
+  assert.deepEqual(fs.readdirSync(path.join(home, '.codex')), ['codex-id.json']);
 });
 
 test('add reports the real outcome when cleanup itself fails', async () => {
@@ -1885,21 +1915,22 @@ test('add reports the real outcome when cleanup itself fails', async () => {
   const env = { HOME: home, CODEX_BIN: writeFakeCodexWithLogin(makeTempHome(), 'new@example.com') };
   fs.mkdirSync(path.join(home, '.codex'));
   fs.writeFileSync(path.join(home, '.codex', 'codex-id.json'), 'X');
-  const { renameSync, rmSync } = fs;
+  const { rmSync } = fs;
   const fail = () => { throw new Error('EPERM'); };
   try {
-    fs.renameSync = fail;
-    await assert.rejects(() => commands.addAccount(env, collect([])), /不是有效的 JSON[\s\S]*新登录保留在：.*\.login\..*cid remove 会清理/);
-    fs.renameSync = renameSync;
-    fs.rmSync(path.join(home, '.codex', 'codex-id.json'));
+    // 入库失败时，清理失败的警告不能盖掉真正的报错。
     fs.rmSync = fail;
+    const warned = [];
+    await assert.rejects(() => commands.addAccount(env, collect([]), collect(warned)), /不是有效的 JSON/);
+    assert.match(warned.join(''), /临时目录未能删除/);
+    rmSync(path.join(home, '.codex', 'codex-id.json'));
     const chunks = [];
     const warnings = [];
     await commands.addAccount(env, collect(chunks), collect(warnings));
     assert.match(chunks.join(''), /已添加账号：new@example\.com/);
     assert.match(warnings.join(''), /临时目录未能删除/);
   } finally {
-    Object.assign(fs, { renameSync, rmSync });
+    fs.rmSync = rmSync;
   }
   assert.deepEqual(readAccounts({ HOME: home }).map((account) => account.id), ['new@example.com']);
 });
@@ -1913,22 +1944,6 @@ test('add works when the codex path contains spaces or percent signs', () => {
   const result = runCli(['add'], { env: { HOME: home, CODEX_BIN: codexBin } });
   assert.equal(result.status, 0, result.stderr);
   assert.deepEqual(readAccounts({ HOME: home }).map((account) => account.id), ['spaced@example.com']);
-});
-
-test('a kept login survives the next cid remove', () => {
-  const home = makeTempHome();
-  const codexBin = writeFakeCodexWithLogin(makeTempHome(), 'new@example.com');
-  fs.mkdirSync(path.join(home, '.codex'));
-  const store = path.join(home, '.codex', 'codex-id.json');
-  fs.writeFileSync(store, 'X');
-  runCli(['add'], { env: { HOME: home, CODEX_BIN: codexBin } });
-  fs.rmSync(store);
-  writeAccounts([normalizeAccount(tokenAuth('a@example.com', '2026-01-01T00:00:00Z', 'a'))], { HOME: home });
-
-  assert.equal(runCli(['remove', '1'], { env: { HOME: home } }).status, 0);
-  const kept = fs.readdirSync(path.join(home, '.codex')).filter((name) => name.includes('login'));
-  assert.equal(kept.length, 1);
-  assert.ok(fs.existsSync(path.join(home, '.codex', kept[0], 'auth.json')));
 });
 
 test('writing the store keeps only the newest entry per account', () => {
@@ -1970,6 +1985,7 @@ test('add does not store an API Key login', { skip: process.platform === 'win32'
   assert.equal(result.status, 1);
   assert.match(result.stderr, /cid add 不接受 API Key/);
   assert.deepEqual(readAccounts({ HOME: home }), []);
+  assert.deepEqual(fs.readdirSync(path.join(home, '.codex')).filter((name) => name.includes('login')), []);
 });
 
 test('a token is never accepted when the request throws a non-Error value', async () => {

@@ -11,7 +11,6 @@ function usage(output = process.stdout) {
   cid list|l
   cid use|u [account]
   cid remove|r <account>
-  cid help
 
 说明：
   account 可以是序号、邮箱、短 ID、pat-短标识或 key-短标识；use 不带 account 时自动选择有额度账号。
@@ -33,8 +32,8 @@ async function main(argv = process.argv.slice(2), io = {}) {
   const output = io.output || process.stdout;
   const errOutput = io.errOutput || process.stderr;
   const env = io.env || process.env;
-  const ALIAS = { l: 'list', a: 'add', u: 'use', r: 'remove', '-h': 'help', '--help': 'help' };
-  const [raw = 'help', ...args] = argv;
+  const ALIAS = { l: 'list', a: 'add', u: 'use', r: 'remove' };
+  const [raw, ...args] = argv;
   const command = ALIAS[raw] || raw;
   // 只有会联网的命令才读代理：list、带令牌的 add、自动选择的 use。
   const online = command === 'list' || (command === 'add' && args.length > 0) || (command === 'use' && args.length === 0);
@@ -61,7 +60,7 @@ async function main(argv = process.argv.slice(2), io = {}) {
       if (args.length !== 1) throw new Error('用法：cid remove <account>');
       commands.removeAccount(args[0], env, output);
       break;
-    case 'help':
+    case undefined:
       usage(output);
       break;
     default:

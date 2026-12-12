@@ -40,8 +40,9 @@ const resolveProxy = (env = process.env, platform = process.platform, run = exec
     return { warning: '读取系统代理失败' };
   }
   const { server, unsupported } = system;
-  // 保留环境里的 NO_PROXY。
-  if (server) return { proxyEnv: { ...env, HTTPS_PROXY: server.includes('://') ? server : `http://${server}` } };
+  // 只带上 NO_PROXY：环境里无效的 http_proxy 等变量会让 Node 拒绝整份配置。
+  const noProxy = Object.fromEntries(Object.entries(env).filter(([name]) => /^no_proxy$/i.test(name)));
+  if (server) return { proxyEnv: { ...noProxy, HTTPS_PROXY: server.includes('://') ? server : `http://${server}` } };
   return unsupported ? { warning: '系统代理是 PAC 或 SOCKS，暂不支持' } : {};
 };
 

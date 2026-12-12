@@ -82,8 +82,8 @@ const removeLoginTempDirs = (env = process.env) => {
 
 const activateAccount = (account, accounts, env = process.env, output = process.stdout) => {
   ensureDir(getCodexHome(env));
-  const authPath = writeCurrentAuth(account.auth, env);
-  output.write(`已切换 Codex 账号：${accountLabel(account, accounts)}，已更新：${authPath}；VS Code Codex 可能需要 Reload Window 或重启 VS Code 后生效。\n`);
+  writeCurrentAuth(account.auth, env);
+  output.write(`已切换到${accountLabel(account, accounts)}，重启 Codex 生效\n`);
 };
 
 const useAccount = (selector, env = process.env, output = process.stdout, errOutput = process.stderr) => {
@@ -149,40 +149,25 @@ const addAccount = async (env = process.env, output = process.stdout, errOutput 
   const root = getCodexHome(env);
   ensureDir(root);
   const tempHome = fs.mkdtempSync(path.join(root, '.login.'));
-  let keepTempHome = false;
   try {
     const result = runCodexLogin(codexBin, { ...env, CODEX_HOME: tempHome });
     if (result.status !== 0) throw new Error(formatCodexLoginFailure(codexBin, result));
-    // 登录成功后出错都保留临时目录，免得用户白登录一次。
-    keepTempHome = true;
     const auth = readAuth(tempHome);
     let login = null;
     try {
       login = auth && normalizeAccount(auth);
     } catch (_) {}
-    if (!login) throw new Error('登录完成，但未能从 auth.json 解析出邮箱或短 ID');
+    if (!login) throw new Error('未能从 auth.json 解析出邮箱或短 ID');
     if (login.isApiKey) throw new Error(API_KEY_REJECTED);
     const { account, overwritten } = upsertAccount(auth, env);
     output.write(`${overwritten ? '已覆盖已有账号' : '已添加账号'}：${displayAccount(account)}\n`);
-  } catch (error) {
-    if (!keepTempHome) {
-      fs.rmSync(tempHome, { recursive: true, force: true });
-      throw error;
-    }
-    // 改名移出 `.login.*`，免得被 cid remove 的临时目录清理一并删掉；改名失败就留在原处。
-    let keptHome = path.join(root, path.basename(tempHome).replace(/^\.login\./, 'login-kept.'));
+  } finally {
+    // 临时目录删不掉只提示，不掩盖添加结果；残留的 `.login.*` 由 cid remove 清理。
     try {
-      fs.renameSync(tempHome, keptHome);
-    } catch (_) {
-      keptHome = `${tempHome}（改名失败，下次 cid remove 会清理它，请尽快取回）`;
+      fs.rmSync(tempHome, { recursive: true, force: true });
+    } catch (error) {
+      errOutput.write(`警告：临时目录未能删除：${tempHome}（${error.message}）\n`);
     }
-    throw new Error(`${error.message}\n新登录保留在：${keptHome}`);
-  }
-  // 已入库，临时目录删不掉只提示，不当作添加失败。
-  try {
-    fs.rmSync(tempHome, { recursive: true, force: true });
-  } catch (error) {
-    errOutput.write(`警告：临时目录未能删除：${tempHome}（${error.message}）\n`);
   }
 };
 
@@ -209,7 +194,7 @@ const addPersonalAccessToken = async (token, env = process.env, output = process
   output.write(`${action}：${displayAccount(account)}\n`);
 };
 
-// 当前账号进入 limited/cooling/offline 后，才尝试切到第一个 available 账号。
+// 当前账号进入 limited/cooling/offline 后，才尝试切到剩余额度最多的 available 账号。
 // API Key 账号按量计费且没有额度数据：既不自动切走，也不会被自动选中。
 const useDefaultAccount = async (env = process.env, output = process.stdout, errOutput = process.stderr) => {
   const { accounts, current: activeAccount } = syncBeforeSwitch(env, output, errOutput);
@@ -234,7 +219,7 @@ const useDefaultAccount = async (env = process.env, output = process.stdout, err
   }
   const next = await term.withProgress(
     activeAccount ? `正在检查当前账号额度：${displayAccount(activeAccount)}` : '正在选择 available 账号...',
-    () => findFirstAvailableAccount(accounts, usageResults, currentKey),
+    () => usage.findBestAvailableAccount(accounts, usageResults, currentKey),
     env,
   );
   if (!next) {
@@ -256,13 +241,6 @@ const getUsageRowColor = ({ planLabel, nextUsed, totalUsed, nextPercent, totalPe
   if (nextUsed >= 100 || nextPercent === '0%' || totalPercent === '0%') return 'gray';
   if (nextUsed >= 97) return 'lightYellow';
   return '';
-};
-
-const findFirstAvailableAccount = (accounts, usageResults, currentKey = '') => {
-  return accounts.find((account) => {
-    if (account.key === currentKey) return false;
-    return usage.accountIsAvailableForAutoSwitch(usageResults, account.key);
-  });
 };
 
 const getTotalResetMode = (resetAt) => {

@@ -54,7 +54,7 @@ CLI 不会打印 token。它优先从 `auth.json` 的 `id_token` payload 中解�
 临时运行：
 
 ```bash
-npx codex-id help
+npx codex-id
 npx codex-id list
 ```
 
@@ -62,14 +62,14 @@ npx codex-id list
 
 ```bash
 npm install -g codex-id
-cid help
+cid
 ```
 
 本地 clone 后运行：
 
 ```bash
-node ./bin/cid help
-./bin/cid help
+node ./bin/cid
+./bin/cid
 ```
 
 ## 多端范围
@@ -141,9 +141,9 @@ cid add at-...
 ```
 
 如果账号库里已有同一账号（区分方式见上文），`add` 会直接覆盖它的 `auth`，
-不会额外保留一份新登录结果，也不会残留 `.login.*` 临时目录。
-登录成功但没能入库时（识别不了、是 API Key 或账号库损坏），新登录会保留在
-`~/.codex/login-kept.*` 并打印路径，便于取回；`cid remove` 不会清理它，用完请手动删除。
+不会额外保留一份新登录结果。`.login.*` 临时目录用完即删；删除失败时会打印警告，残留的目录由 `cid remove` 清理。
+登录成功但没能入库时（识别不了、是 API Key 或账号库损坏），只报出原因，
+并删掉这次的临时登录（删不掉时会打印警告和路径）；排除原因后重新 `cid add` 即可。
 
 查看账号列表：
 
@@ -190,7 +190,7 @@ cid use 6b17e1c8
 - 当前账号额度为“未知”（网络或服务异常、接口没给额度数据）时不切换
 - API Key 账号按量计费：当前是它时不自动切走，也不会自动切到它；
   需要时用 `cid use <账号>` 手动切换
-- 触发自动切换后，会切到第一个 available 账号
+- 触发自动切换后，会切到剩余额度最多的 available 账号（先按下文的判定窗口比较，相同再比 Total 剩余，仍相同取列表靠前的）
 - 如果列表里没有 available 账号，也不会强制切换
 - 如果额度接口不可用，或当前没有 available 账号，则报错或保持不切换
 
@@ -199,7 +199,7 @@ cid use 6b17e1c8
 - 付费账号比较 Next 剩余额度；只要 Total 剩余额度为 0，就视为冷却账号，不参与自动切换
 - 免费账号和只有总周期限额的账号没有 Next 额度，只比较 Total 剩余额度
 - 只有 Next 额度、没有 Total 的付费账号，只比较 Next 剩余额度
-- 自动切换不比较当前账号和目标账号的具体百分比
+- 是否切走只看当前账号的状态，不拿当前账号和候选账号比百分比；候选账号之间才按剩余额度挑选
 
 `use` 带账号时会把目标账号的 `auth.json` 覆盖到：
 

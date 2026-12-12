@@ -90,6 +90,9 @@ const classifyPrimaryWindow = (usedPercent) => {
   return ACCOUNT_USAGE_STATES.AVAILABLE;
 };
 
+// 免费账号和只有总周期限额的账号没有 Next 窗口，只看 Total。
+const totalOnly = (item) => item.plan === 'free' || !isPercent(item.next_used);
+
 // 统一账号额度状态，供自动切换和后续展示逻辑复用。
 const getAccountUsageState = (item) => {
   if (!item || (!isPercent(item.next_used) && !isPercent(item.total_used))) {
@@ -97,8 +100,7 @@ const getAccountUsageState = (item) => {
     const rejected = !item || item.error === 401 || item.error === 403;
     return rejected ? ACCOUNT_USAGE_STATES.OFFLINE : ACCOUNT_USAGE_STATES.UNKNOWN;
   }
-  // 免费账号和只有总周期限额的账号没有 Next 窗口，只按 Total 判断。
-  if (item.plan === 'free' || !isPercent(item.next_used)) return classifyPrimaryWindow(item.total_used);
+  if (totalOnly(item)) return classifyPrimaryWindow(item.total_used);
   // 只有 Next 窗口的账号（如部分 team 访问令牌账号）只按 Next 判断。
   if (isPercent(item.total_used) && item.total_used >= QUOTA_COOLING_PERCENT) {
     return ACCOUNT_USAGE_STATES.COOLING;
@@ -114,18 +116,28 @@ const accountShouldAutoSwitch = (results, key) => {
   ].includes(getAccountUsageState(usageFor(results, key)));
 };
 
-const accountIsAvailableForAutoSwitch = (results, key) => {
-  return getAccountUsageState(usageFor(results, key)) === ACCOUNT_USAGE_STATES.AVAILABLE;
+// 挑剩余额度最多的 available 账号：先比判定状态的那个窗口，再比 Total（免得切到总额度快耗尽的号），都相同取列表靠前的。
+const findBestAvailableAccount = (accounts, results, currentKey = '') => {
+  let best = null;
+  let bestRank = [Infinity, Infinity];
+  for (const account of accounts) {
+    const item = usageFor(results, account.key);
+    if (account.key === currentKey || getAccountUsageState(item) !== ACCOUNT_USAGE_STATES.AVAILABLE) continue;
+    const total = isPercent(item.total_used) ? item.total_used : 0;
+    const rank = [totalOnly(item) ? item.total_used : item.next_used, total];
+    if (rank[0] < bestRank[0] || (rank[0] === bestRank[0] && rank[1] < bestRank[1])) [best, bestRank] = [account, rank];
+  }
+  return best;
 };
 
 module.exports = {
   ACCOUNT_USAGE_STATES,
-  accountIsAvailableForAutoSwitch,
   accountShouldAutoSwitch,
   fetchPersonalAccessTokenProfile,
   getAccountUsageState,
   hasUsageData,
   hasUsageFields,
+  findBestAvailableAccount,
   loadUsage,
   usageFor,
 };
