@@ -32,8 +32,19 @@ const validateName = (name) => {
 
 const refreshedAt = (auth) => Date.parse(auth.last_refresh) || 0;
 
+// 终端输出一律脱敏：用户名只留首尾各 1 位（1 位时全遮），域名保留。
+const maskEmail = (email) => {
+  const at = email.lastIndexOf('@');
+  if (at < 1) return email;
+  const name = email.slice(0, at);
+  const masked = name.length < 3
+    ? `${name.slice(0, name.length - 1)}*`
+    : `${name[0]}${'*'.repeat(name.length - 2)}${name[name.length - 1]}`;
+  return masked + email.slice(at);
+};
+
 const displayAccount = (account) => {
-  return account.email || account.shortId || account.tokenId || account.id;
+  return account.email ? maskEmail(account.email) : account.id;
 };
 
 // 同名账号（同一邮箱的多个工作空间或多个令牌）附带短 ID 区分。
@@ -57,7 +68,7 @@ const normalizeAccount = (auth) => {
 };
 
 const accountMatches = (account, selector) => {
-  return [account.id, account.email, account.shortId, account.tokenId, displayAccount(account)].includes(selector);
+  return [account.id, account.email, account.shortId, account.tokenId].includes(selector);
 };
 
 const readAccounts = (env = process.env) => {
@@ -86,7 +97,7 @@ const writeAccounts = (accounts, env = process.env) => {
   }
   // 同名时再按 key 排序，避免覆盖写入后编号漂移。
   const sorted = [...newest.values()].sort((a, b) => {
-    return displayAccount(a).localeCompare(displayAccount(b), 'en') || a.key.localeCompare(b.key, 'en');
+    return a.id.localeCompare(b.id, 'en') || a.key.localeCompare(b.key, 'en');
   });
   const payload = {
     version: STORE_VERSION,
@@ -142,6 +153,7 @@ module.exports = {
   accountLabel,
   displayAccount,
   findLogin,
+  maskEmail,
   normalizeAccount,
   readAccounts,
   readCurrentLogin,

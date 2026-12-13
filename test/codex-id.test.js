@@ -8,7 +8,7 @@ const { PassThrough, Writable } = require('node:stream');
 const { test } = require('node:test');
 const commands = require('../src/commands');
 const usage = require('../src/usage');
-const { normalizeAccount, readAccounts, validateName, writeAccounts } = require('../src/accounts');
+const { maskEmail, normalizeAccount, readAccounts, validateName, writeAccounts } = require('../src/accounts');
 const { tokenExpiresSoon } = require('../src/refresh');
 const { getUsageRowColor } = commands;
 const { ACCOUNT_USAGE_STATES } = usage;
@@ -181,13 +181,20 @@ test('cid without a command shows help, and help is no longer a command', () => 
   }
 });
 
+test('maskEmail keeps the first and last character of the name and the domain', () => {
+  assert.equal(maskEmail('alice.wang@example.com'), 'a********g@example.com');
+  assert.equal(maskEmail('ab@x.com'), 'a*@x.com');
+  assert.equal(maskEmail('a@x.com'), '*@x.com');
+  assert.equal(maskEmail('not-an-email'), 'not-an-email');
+});
+
 test('list shows sorted accounts and marks the current account', () => {
   const home = makeTempHome();
   const accountsRoot = path.join(home, '.codex-test-accounts');
 
-  writeAuth(path.join(accountsRoot, 'z@example.com'), 'z@example.com');
-  writeAuth(path.join(accountsRoot, 'a@example.com'), 'a@example.com');
-  writeAuth(path.join(home, '.codex'), 'a@example.com');
+  writeAuth(path.join(accountsRoot, 'zoe@example.com'), 'zoe@example.com');
+  writeAuth(path.join(accountsRoot, 'alice@example.com'), 'alice@example.com');
+  writeAuth(path.join(home, '.codex'), 'alice@example.com');
 
   const result = runCli(['list'], {
     env: {
@@ -197,8 +204,10 @@ test('list shows sorted accounts and marks the current account', () => {
 
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /No\.\s+Account\s+Plan/);
-  assert.match(result.stdout, /1\*\s+a@example\.com\s+离线/);
-  assert.match(result.stdout, /2\s+z@example\.com\s+离线/);
+  assert.match(result.stdout, /1\*\s+a\*{3}e@example\.com\s+离线/);
+  assert.match(result.stdout, /2\s+z\*e@example\.com\s+离线/);
+  // 终端输出只显示脱敏邮箱。
+  assert.doesNotMatch(result.stdout, /alice@example\.com|zoe@example\.com/);
 });
 
 test('list ignores hidden account directories', () => {
@@ -214,8 +223,8 @@ test('list ignores hidden account directories', () => {
   });
 
   assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stdout, /1\s+a@example\.com\s+离线/);
-  assert.doesNotMatch(result.stdout, /backup@example\.com/);
+  assert.match(result.stdout, /1\s+\*@example\.com\s+离线/);
+  assert.doesNotMatch(result.stdout, /b\*{4}p@example\.com|backup@example\.com/);
 });
 
 test('list shows progress on stderr when progress is forced', () => {
@@ -355,7 +364,7 @@ test('list reports refresh failure and continues with old auth', async () => {
     usageFetch: async () => ({ ok: false, status: 401 }),
   });
 
-  assert.match(stderr.join(''), /续期失败：expired@example\.com：刷新接口返回 401/);
+  assert.match(stderr.join(''), /续期失败：e\*{5}d@example\.com：刷新接口返回 401/);
   assert.equal(readAccounts({ HOME: home })[0].auth.tokens.access_token, accessToken);
 });
 
@@ -399,7 +408,7 @@ test('list renders usage columns and light gray cooling rows', async () => {
   const stdout = chunks.join('');
   assert.match(stdout, /No\.\s+Account\s+Plan\s+Next\s+Total/);
   assert.match(stdout, /\u001b\[1mNo\.\s+Account\s+Plan\s+Next\s+Total\s+\u001b\[0m/);
-  assert.match(stdout, /\u001b\[90m1\s+free@example\.com\s+Free\s+-\s+0%/);
+  assert.match(stdout, /\u001b\[90m1\s+f\*\*e@example\.com\s+Free\s+-\s+0%/);
 });
 
 test('list displays personal access token email from usage response', async () => {
@@ -433,7 +442,7 @@ test('list displays personal access token email from usage response', async () =
     usage.loadUsage = originalLoadUsage;
   }
 
-  assert.match(chunks.join(''), /1\s+token@example\.com\s+Team\s+90%\s+69%/);
+  assert.match(chunks.join(''), /1\s+t\*{3}n@example\.com\s+Team\s+90%\s+69%/);
   assert.doesNotMatch(chunks.join(''), /pat-CQUreFI/);
 });
 
@@ -500,7 +509,7 @@ test('list renders monthly total window without window label', async () => {
 
   const stdout = chunks.join('');
   assert.match(stdout, /No\.\s+Account\s+Plan\s+Next\s+Total/);
-  assert.match(stdout, /free@example\.com\s+Free\s+-\s+95% \(\d{2}-\d{2}\)/);
+  assert.match(stdout, /f\*\*e@example\.com\s+Free\s+-\s+95% \(\d{2}-\d{2}\)/);
   assert.doesNotMatch(stdout, /30d|2592000|7d|5h/);
 });
 
@@ -537,7 +546,7 @@ test('list renders near total reset as time', async () => {
   }
 
   const stdout = chunks.join('');
-  assert.match(stdout, /near-total@example\.com\s+Free\s+-\s+95% \(\d{2}:\d{2}\)/);
+  assert.match(stdout, /n\*{8}l@example\.com\s+Free\s+-\s+95% \(\d{2}:\d{2}\)/);
 });
 
 test('current account keeps its status color instead of selected color', async () => {
@@ -579,7 +588,7 @@ test('current account keeps its status color instead of selected color', async (
   }
 
   const stdout = chunks.join('');
-  assert.match(stdout, /\u001b\[90m1\u001b\[0m\u001b\[32m\*\u001b\[0m\u001b\[90m\s+current@example\.com\s+Pro\s+0%/);
+  assert.match(stdout, /\u001b\[90m1\u001b\[0m\u001b\[32m\*\u001b\[0m\u001b\[90m\s+c\*{5}t@example\.com\s+Pro\s+0%/);
 });
 
 test('usage rows use status colors for limited and cooling accounts', () => {
@@ -852,7 +861,7 @@ test('use without selector keeps current account when no available account exist
 
   const activeAuth = JSON.parse(fs.readFileSync(path.join(home, '.codex', 'auth.json'), 'utf8'));
   assert.equal(activeAuth.tokens.id_token, makeJwt('current@example.com'));
-  assert.match(chunks.join(''), /当前 Codex 账号没有 available 替代账号：current@example\.com，未切换账号。/);
+  assert.match(chunks.join(''), /当前 Codex 账号没有 available 替代账号：c\*{5}t@example\.com，未切换账号。/);
 });
 
 test('use without selector keeps current account while current state is available', async () => {
@@ -887,7 +896,7 @@ test('use without selector keeps current account while current state is availabl
 
   const activeAuth = JSON.parse(fs.readFileSync(path.join(home, '.codex', 'auth.json'), 'utf8'));
   assert.equal(activeAuth.tokens.id_token, makeJwt('current@example.com'));
-  assert.match(chunks.join(''), /当前 Codex 账号状态无需自动切换：current@example\.com，未切换账号。/);
+  assert.match(chunks.join(''), /当前 Codex 账号状态无需自动切换：c\*{5}t@example\.com，未切换账号。/);
 });
 
 test('use without selector switches to an available account when current state is limited', async () => {
@@ -922,7 +931,7 @@ test('use without selector switches to an available account when current state i
 
   const activeAuth = JSON.parse(fs.readFileSync(path.join(home, '.codex', 'auth.json'), 'utf8'));
   assert.equal(activeAuth.tokens.id_token, makeJwt('better@example.com'));
-  assert.match(chunks.join(''), /已切换到better@example\.com/);
+  assert.match(chunks.join(''), /已切换到b\*{4}r@example\.com/);
 });
 
 test('use without selector skips paid accounts whose total quota is cooling', async () => {
@@ -960,7 +969,7 @@ test('use without selector skips paid accounts whose total quota is cooling', as
   const activeAuth = JSON.parse(fs.readFileSync(path.join(home, '.codex', 'auth.json'), 'utf8'));
   assert.equal(activeAuth.tokens.id_token, makeJwt('z-better@example.com'));
   assert.doesNotMatch(chunks.join(''), /已切换到a-cooldown@example\.com/);
-  assert.match(chunks.join(''), /已切换到z-better@example\.com/);
+  assert.match(chunks.join(''), /已切换到z\*{6}r@example\.com/);
 });
 
 test('use without selector switches to the available account with the most remaining quota', async () => {
@@ -998,7 +1007,7 @@ test('use without selector switches to the available account with the most remai
   const activeAuth = JSON.parse(fs.readFileSync(path.join(home, '.codex', 'auth.json'), 'utf8'));
   // z 的 Next 只用了 2%，比排在前面、用了 50% 的 a 剩得多。
   assert.equal(activeAuth.tokens.id_token, makeJwt('z-available@example.com'));
-  assert.match(chunks.join(''), /已切换到z-available@example\.com/);
+  assert.match(chunks.join(''), /已切换到z\*{9}e@example\.com/);
 });
 
 test('auto switch compares Total for free accounts, breaks Next ties by Total, then list order', async () => {
@@ -1024,7 +1033,7 @@ test('auto switch compares Total for free accounts, breaks Next ties by Total, t
     usage.loadUsage = originalLoadUsage;
   }
   // b、c、d 的 Next 都用了 10%：b 的 Total 快耗尽，再比 Total；c、d 完全相同时取列表靠前的 c。
-  assert.match(chunks.join(''), /已切换到c-tie@example\.com，重启 Codex 生效\n/);
+  assert.match(chunks.join(''), /已切换到c\*{3}e@example\.com，重启 Codex 生效\n/);
 });
 
 test('use copies selected account auth into the active Codex slot', () => {
@@ -1039,7 +1048,7 @@ test('use copies selected account auth into the active Codex slot', () => {
   });
 
   assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stdout, /已切换到b@example\.com/);
+  assert.match(result.stdout, /已切换到\*@example\.com/);
 
   const activeAuth = JSON.parse(fs.readFileSync(path.join(home, '.codex', 'auth.json'), 'utf8'));
   assert.equal(activeAuth.tokens.id_token, makeJwt('b@example.com'));
@@ -1084,7 +1093,7 @@ test('add accepts a personal access token argument', async () => {
     }),
   });
 
-  assert.match(chunks.join(''), /已添加访问令牌账号：token@example\.com/);
+  assert.match(chunks.join(''), /已添加访问令牌账号：t\*{3}n@example\.com/);
   assert.deepEqual(readAccountsFile(home), {
     version: 1,
     accounts: [{
@@ -1138,7 +1147,7 @@ test('use copies personal access token auth into the active Codex slot', () => {
   });
 
   assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stdout, /已切换到token@example\.com/);
+  assert.match(result.stdout, /已切换到t\*{3}n@example\.com/);
 
   const activeAuth = JSON.parse(fs.readFileSync(path.join(home, '.codex', 'auth.json'), 'utf8'));
   assert.deepEqual(activeAuth, {
@@ -1163,7 +1172,7 @@ test('use still accepts personal access token fallback selector when email exist
   });
 
   assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stdout, /已切换到token@example\.com/);
+  assert.match(result.stdout, /已切换到t\*{3}n@example\.com/);
 });
 
 test('list shows short account_id when email is missing', () => {
@@ -1220,7 +1229,7 @@ test('add overwrites an existing account with the new login result', () => {
   });
 
   assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stdout, /已覆盖已有账号：existing@example\.com/);
+  assert.match(result.stdout, /已覆盖已有账号：e\*{6}g@example\.com/);
 
   const auth = readAccounts({ HOME: home })[0].auth;
   assert.equal(auth.tokens.refresh_token, 'new-token');
@@ -1411,13 +1420,13 @@ test('unsupported or unreadable system proxy is reported', () => {
 
 test('list explains offline and unknown accounts from a single usage query', async () => {
   const home = makeTempHome();
-  writeAccounts(['a@example.com', 'b@example.com'].map((email) => normalizeAccount({
+  writeAccounts(['alice@example.com', 'bob@example.com'].map((email) => normalizeAccount({
     tokens: { id_token: makeJwt(email), access_token: makeAccessToken(864000), account_id: `account-${email}` },
   })), { HOME: home });
   const calls = [];
   const usageFetch = async (url, options) => {
     calls.push(url);
-    if (options.headers['ChatGPT-Account-Id'] === 'account-a@example.com') return { ok: false, status: 401 };
+    if (options.headers['ChatGPT-Account-Id'] === 'account-alice@example.com') return { ok: false, status: 401 };
     throw Object.assign(new TypeError('fetch failed'), { cause: { code: 'ECONNRESET' } });
   };
   const chunks = [];
@@ -1426,8 +1435,8 @@ test('list explains offline and unknown accounts from a single usage query', asy
   await commands.listAccounts({ HOME: home, CX_PROGRESS: '0' }, output, { usageFetch });
 
   assert.equal(calls.length, 2);
-  assert.match(chunks.join(''), /a@example\.com +离线/);
-  assert.match(chunks.join(''), /b@example\.com +未知（ECONNRESET）/);
+  assert.match(chunks.join(''), /a\*{3}e@example\.com +离线/);
+  assert.match(chunks.join(''), /b\*b@example\.com +未知（ECONNRESET）/);
 });
 
 test('vscode codex lookup skips non-Windows binaries on Windows', () => {
@@ -1532,7 +1541,7 @@ test('a token login without email still counts as the stored account with email'
   const listed = runCli(['list'], { env: { HOME: home } });
   const removed = runCli(['remove', 'a@example.com'], { env: { HOME: home } });
 
-  assert.match(listed.stdout, /1\*\s+a@example\.com/);
+  assert.match(listed.stdout, /1\*\s+\*@example\.com/);
   assert.match(removed.stderr, /不能删除当前生效账号/);
   assert.equal(readAccounts({ HOME: home }).length, 1);
 });
@@ -1571,14 +1580,15 @@ test('list numbers rows in the stored order after a token gains its email', asyn
   const env = { HOME: home, CX_PROGRESS: '0' };
   writeAccounts([
     normalizeAccount(patAuth('at-unnamed-token-zzzzzz')),
-    normalizeAccount(patAuth('at-named-token-000000', 'm@example.com')),
+    normalizeAccount(patAuth('at-named-token-000000', 'mia@example.com')),
   ], env);
   const output = sink();
 
-  await commands.listAccounts(env, output, { usageFetch: usageWithEmail({ 'at-unnamed-token-zzzzzz': 'a@example.com' }) });
+  await commands.listAccounts(env, output, { usageFetch: usageWithEmail({ 'at-unnamed-token-zzzzzz': 'alice@example.com' }) });
 
   const listed = [...output.text().matchAll(/^\d\*?\s+(\S+)/gm)].map((match) => match[1]);
-  assert.deepEqual(listed, readAccounts(env).map((account) => account.id));
+  assert.deepEqual(readAccounts(env).map((account) => account.id), ['alice@example.com', 'mia@example.com']);
+  assert.deepEqual(listed, ['a***e@example.com', 'm*a@example.com']);
 });
 
 test('adding a stored token again keeps one account', async () => {
@@ -1606,8 +1616,8 @@ test('each workspace of one email is stored and listed separately', () => {
   const result = runCli(['list'], { env: { HOME: home } });
 
   assert.deepEqual(storedWorkspaces(home), ['aaaaaaaa-personal', 'bbbbbbbb-business']);
-  assert.match(result.stdout, /1\s+a@example\.com \(aaaaaaaa\)/);
-  assert.match(result.stdout, /2\*\s+a@example\.com \(bbbbbbbb\)/);
+  assert.match(result.stdout, /1\s+\*@example\.com \(aaaaaaaa\)/);
+  assert.match(result.stdout, /2\*\s+\*@example\.com \(bbbbbbbb\)/);
 });
 
 test('an ambiguous email is rejected and number or short id picks one workspace', () => {
@@ -1618,7 +1628,7 @@ test('an ambiguous email is rejected and number or short id picks one workspace'
 
   const ambiguous = runCli(['remove', 'a@example.com'], { env: { HOME: home } });
   assert.equal(ambiguous.status, 1);
-  assert.match(ambiguous.stderr, /匹配到多个账号.*1 a@example\.com \(aaaaaaaa\)/);
+  assert.match(ambiguous.stderr, /匹配到多个账号.*1 \*@example\.com \(aaaaaaaa\)/);
   assert.equal(storedWorkspaces(home).length, 3);
 
   assert.equal(runCli(['use', 'bbbbbbbb'], { env: { HOME: home } }).status, 0);
@@ -1659,8 +1669,9 @@ test('an access token and a login sharing an email stay separate', async () => {
   await commands.listAccounts(env, output, { usageFetch: usageWithEmail({ 'at-current-token-000000': 'a@example.com' }) });
 
   assert.equal(readAccounts(env).length, 2);
-  assert.equal(output.text().match(/\*/g).length, 1);
-  assert.match(output.text(), /\*\s+a@example\.com \(pat-n-000000\)/);
+  // 脱敏邮箱本身含 *，只数行首序号后的当前标记。
+  assert.equal(output.text().match(/^\d+\*/gm).length, 1);
+  assert.match(output.text(), /^\d+\*\s+\*@example\.com \(pat-n-000000\)/m);
 });
 
 const collect = (chunks) => new Writable({ write(chunk, _, done) { chunks.push(chunk.toString()); done(); } });
@@ -1881,7 +1892,7 @@ test('list still marks the current account when renewal changes its email', asyn
   const chunks = [];
 
   await commands.listAccounts(env, collect(chunks), { refreshFetch, usageFetch: async () => ({ ok: false, status: 500 }), errOutput: collect([]) });
-  assert.match(chunks.join(''), /1\*\s+renamed@example\.com/);
+  assert.match(chunks.join(''), /1\*\s+r\*{5}d@example\.com/);
   assert.equal(readAccounts({ HOME: home })[0].auth.tokens.account_id, 'workspace');
 });
 
@@ -1889,13 +1900,14 @@ test('list numbering matches the store after renewal changes the sort order', as
   const home = makeTempHome();
   const env = { HOME: home, CX_PROGRESS: '0', NO_COLOR: '1' };
   const auth = (email, ttl) => ({ tokens: { id_token: makeJwt(email), access_token: makeAccessToken(ttl), account_id: `id-${email}`, refresh_token: 'r' } });
-  writeAccounts([normalizeAccount(auth('a@x.com', 60)), normalizeAccount(auth('b@x.com', 864000))], env);
-  const refreshFetch = async () => ({ ok: true, json: async () => ({ access_token: makeAccessToken(864000), id_token: makeJwt('c@x.com') }) });
+  writeAccounts([normalizeAccount(auth('alice@x.com', 60)), normalizeAccount(auth('bob@x.com', 864000))], env);
+  const refreshFetch = async () => ({ ok: true, json: async () => ({ access_token: makeAccessToken(864000), id_token: makeJwt('carol@x.com') }) });
   const chunks = [];
 
   await commands.listAccounts(env, collect(chunks), { refreshFetch, usageFetch: async () => ({ ok: false, status: 500 }), errOutput: collect([]) });
   const shown = [...chunks.join('').matchAll(/^\d+\s+(\S+@\S+)/gm)].map((match) => match[1]);
-  assert.deepEqual(shown, readAccounts(env).map((account) => account.id));
+  assert.deepEqual(readAccounts(env).map((account) => account.id), ['bob@x.com', 'carol@x.com']);
+  assert.deepEqual(shown, ['b*b@x.com', 'c***l@x.com']);
 });
 
 test('add reports a login it could not store and leaves nothing behind', () => {
@@ -1927,7 +1939,7 @@ test('add reports the real outcome when cleanup itself fails', async () => {
     const chunks = [];
     const warnings = [];
     await commands.addAccount(env, collect(chunks), collect(warnings));
-    assert.match(chunks.join(''), /已添加账号：new@example\.com/);
+    assert.match(chunks.join(''), /已添加账号：n\*w@example\.com/);
     assert.match(warnings.join(''), /临时目录未能删除/);
   } finally {
     fs.rmSync = rmSync;
