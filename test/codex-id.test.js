@@ -171,7 +171,7 @@ const runCli = (args, options = {}) => {
 test('cid without a command shows help, and help is no longer a command', () => {
   const result = runCli([]);
   assert.equal(result.status, 0);
-  assert.match(result.stdout, /cid - Codex 账号切换助手/);
+  assert.match(result.stdout, /cid v\S+ - Codex 账号切换助手/);
   assert.match(result.stdout, /cid list\|l/);
   assert.doesNotMatch(result.stdout, /\bcx\b|cid help/);
   for (const flag of ['help', '-h', '--help']) {
@@ -179,6 +179,24 @@ test('cid without a command shows help, and help is no longer a command', () => 
     assert.equal(removed.status, 1);
     assert.match(removed.stderr, /未知命令/);
   }
+});
+
+test('cid without a command shows version and skips the update check outside a terminal', () => {
+  const { version } = require('../package.json');
+  const result = runCli([]);
+  assert.equal(result.status, 0);
+  assert.ok(result.stdout.startsWith(`cid v${version} - `));
+  // runCli 的 stdout 是管道：不检查更新，也就不读代理、不提示。
+  assert.equal(result.stderr, '');
+});
+
+test('checkUpdate reports only a strictly newer registry version', async () => {
+  const { checkUpdate } = require('../src/update');
+  const registry = (version) => async () => ({ ok: true, json: async () => ({ version }) });
+  assert.match(await checkUpdate(registry('0.10.0'), '0.9.3'), /发现新版本 v0\.10\.0（当前 v0\.9\.3）/);
+  assert.equal(await checkUpdate(registry('0.3.0'), '0.3.0'), '');
+  assert.equal(await checkUpdate(registry('0.2.9'), '0.3.0'), '');
+  await assert.rejects(checkUpdate(async () => ({ ok: false, status: 503 }), '0.3.0'), /HTTP 503/);
 });
 
 test('maskEmail keeps the first and last character of the name and the domain', () => {

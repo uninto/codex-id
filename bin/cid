@@ -2,9 +2,10 @@
 
 const commands = require('../src/commands');
 const { setupProxy } = require('../src/proxy');
+const { CURRENT_VERSION, checkUpdate } = require('../src/update');
 
 function usage(output = process.stdout) {
-  output.write(`cid - Codex 账号切换助手
+  output.write(`cid v${CURRENT_VERSION} - Codex 账号切换助手
 
 命令：
   cid add|a [personal_access_token]
@@ -35,8 +36,10 @@ async function main(argv = process.argv.slice(2), io = {}) {
   const ALIAS = { l: 'list', a: 'add', u: 'use', r: 'remove' };
   const [raw, ...args] = argv;
   const command = ALIAS[raw] || raw;
-  // 只有会联网的命令才读代理：list、带令牌的 add、自动选择的 use。
-  const online = command === 'list' || (command === 'add' && args.length > 0) || (command === 'use' && args.length === 0);
+  // 只在终端里手动运行时检查更新；脚本、管道调用不联网。
+  const checkUpdates = command === undefined && Boolean(output.isTTY);
+  // 只有会联网的命令才读代理：检查更新、list、带令牌的 add、自动选择的 use。
+  const online = checkUpdates || command === 'list' || (command === 'add' && args.length > 0) || (command === 'use' && args.length === 0);
   if (online) setupProxy(env, errOutput);
 
   switch (command) {
@@ -62,6 +65,12 @@ async function main(argv = process.argv.slice(2), io = {}) {
       break;
     case undefined:
       usage(output);
+      if (!checkUpdates) break;
+      try {
+        output.write(await checkUpdate());
+      } catch (_) {
+        // 检查更新失败时静默：这只是附带提醒，断网不该打扰用户。
+      }
       break;
     default:
       // 不回显输入：可能是误敲成命令的令牌。
